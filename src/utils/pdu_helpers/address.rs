@@ -107,8 +107,8 @@ fn address_numeric_to_pdu(utf8: &str) -> Result<String, Error> {
 fn address_numeric_from_pdu(pdu: &str) -> Result<String, Error> {
     let mut result = String::new();
     for c in pdu.chars() {
-        match c {
-            '0'..='9' | 'F' => result.push(c),
+        match c.to_ascii_uppercase() {
+            '0'..='9' | 'F' => result.push(c.to_ascii_uppercase()),
             _ => return Err(Error::new("Invalid HEX char")),
         }
     }

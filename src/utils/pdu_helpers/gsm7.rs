@@ -22,13 +22,30 @@ pub(crate) fn gsm7_pdu_from_string(utf: &str) -> Result<String, Gsm7Error> {
 }
 
 pub(crate) fn gsm7_pdu_to_string(pdu: &str) -> Result<String, Gsm7Error> {
-    let mut bytes = Vec::new();
+    let bytes = hex_to_bytes(pdu)?;
+    gsm7_to_string(&bytes, 0, None)
+}
+
+pub(crate) fn gsm7_pdu_to_string_with_offset(
+    pdu: &str,
+    bit_offset: usize,
+    max_septets: usize,
+) -> Result<String, Gsm7Error> {
+    let bytes = hex_to_bytes(pdu)?;
+    gsm7_to_string(&bytes, bit_offset, Some(max_septets))
+}
+
+fn hex_to_bytes(pdu: &str) -> Result<Vec<u8>, Gsm7Error> {
+    if pdu.len() % 2 != 0 {
+        return Err(Gsm7Error::InvalidData);
+    }
+    let mut bytes = Vec::with_capacity(pdu.len() / 2);
     for i in 0..pdu.len() / 2 {
         let byte =
             u8::from_str_radix(&pdu[i * 2..i * 2 + 2], 16).map_err(|_| Gsm7Error::InvalidData)?;
         bytes.push(byte);
     }
-    gsm7_to_string(&bytes)
+    Ok(bytes)
 }
 
 // Ref: https://en.wikipedia.org/wiki/GSM_03.38
@@ -62,21 +79,36 @@ impl Display for Gsm7Error {
 
 impl error::Error for Gsm7Error {}
 
-fn gsm7_to_string(gsm7: &[u8]) -> Result<String, Gsm7Error> {
-    let mut bit_start = 0;
+fn gsm7_to_string(
+    gsm7: &[u8],
+    bit_offset: usize,
+    max_septets: Option<usize>,
+) -> Result<String, Gsm7Error> {
+    let mut bit_start = bit_offset;
+    let mut septets_read = 0;
     let mut result = String::new();
-    while bit_start < gsm7.len() * 8 {
-        if bit_start > gsm7.len() * 8 - 7 {
-            break;
+    let total_bits = gsm7.len() * 8;
+    while bit_start + 7 <= total_bits {
+        if let Some(limit) = max_septets {
+            if septets_read >= limit {
+                break;
+            }
         }
         let septet = septet_read(bit_start, gsm7);
         bit_start += 7;
+        septets_read += 1;
         if septet == GSM7_ESC {
-            if bit_start > gsm7.len() * 8 - 7 {
+            if bit_start + 7 > total_bits {
                 return Err(Gsm7Error::UnexpectedEndOfData);
+            }
+            if let Some(limit) = max_septets {
+                if septets_read >= limit {
+                    return Err(Gsm7Error::UnexpectedEndOfData);
+                }
             }
             let septet = septet_read(bit_start, gsm7);
             bit_start += 7;
+            septets_read += 1;
             match septet {
                 0x0A => result.push('\x0C'),
                 0x14 => result.push('^'),
