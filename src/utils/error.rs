@@ -10,6 +10,7 @@ use std::{error, panic::Location};
 use log::error;
 
 #[derive(Debug)]
+#[allow(dead_code)]
 pub(crate) enum ErrorKind {
     String(String),
     Error(Box<dyn error::Error + Send + Sync>),

@@ -10,15 +10,14 @@
 //! section of the zbus documentation.
 //!
 
-use zbus::dbus_proxy;
+use zbus::proxy;
 
-#[dbus_proxy(
+#[proxy(
     default_service = "org.freedesktop.ModemManager1",
     interface = "org.freedesktop.ModemManager1.Modem.Contacts",
-    assume_defaults = true,
-    gen_blocking = false
+    assume_defaults = true
 )]
-trait Contacts {
+pub trait Contacts {
     /// Add method
     fn add(
         &self,
@@ -49,7 +48,7 @@ trait Contacts {
     ) -> zbus::Result<Vec<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>>;
 
     /// Added signal
-    #[dbus_proxy(signal)]
+    #[zbus(signal)]
     fn added(
         &self,
         index: u32,
@@ -57,6 +56,6 @@ trait Contacts {
     ) -> zbus::Result<()>;
 
     /// Deleted signal
-    #[dbus_proxy(signal)]
+    #[zbus(signal)]
     fn deleted(&self, index: u32) -> zbus::Result<()>;
 }

@@ -22,8 +22,9 @@ use android_hardware_radio_modem::aidl::android::hardware::radio::modem::{
     IRadioModem::*, IRadioModemIndication::*, IRadioModemResponse::*, NvItem::*, NvWriteItem::*,
     RadioCapability::*, RadioState::*, ResetNvType::*,
 };
-use async_std::task::{block_on, spawn};
-use async_std::{stream::StreamExt, sync::RwLock};
+use crate::utils::binder_async::{block_on, spawn};
+use futures::StreamExt;
+use tokio::sync::RwLock;
 use binder::{BinderFeatures, Strong};
 use futures::{select, FutureExt};
 use log::info;
@@ -58,10 +59,10 @@ impl RadioModemShared {
         {
             let mut shared = block_on(shared_in.write());
             shared.modem_proxy = Some(modem_proxy.clone());
-            let conn = modem_proxy.connection();
+            let conn = modem_proxy.inner().connection();
             let sim_path = block_on(modem_proxy.sim());
             if let Ok(sim_path) = sim_path {
-                shared.sim_proxy = Some(block_on(SimProxy::builder(conn).path(sim_path)?.build())?);
+                shared.sim_proxy = Some(block_on(SimProxy::builder(conn).path(sim_path).build())?);
             }
             shared.modem_bound = true;
         }

@@ -10,15 +10,14 @@
 //! section of the zbus documentation.
 //!
 
-use zbus::dbus_proxy;
+use zbus::proxy;
 
-#[dbus_proxy(
+#[proxy(
     default_service = "org.freedesktop.ModemManager1",
     interface = "org.freedesktop.ModemManager1.Bearer",
-    assume_defaults = true,
-    gen_blocking = false
+    assume_defaults = true
 )]
-trait Bearer {
+pub trait Bearer {
     /// Connect method
     fn connect(&self) -> zbus::Result<()>;
 
@@ -26,60 +25,60 @@ trait Bearer {
     fn disconnect(&self) -> zbus::Result<()>;
 
     /// BearerType property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn bearer_type(&self) -> zbus::Result<u32>;
 
     /// Connected property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn connected(&self) -> zbus::Result<bool>;
 
     /// ConnectionError property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn connection_error(&self) -> zbus::Result<(String, String)>;
 
     /// Interface property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn interface(&self) -> zbus::Result<String>;
 
     /// Ip4Config property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn ip4_config(
         &self,
     ) -> zbus::Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>;
 
     /// Ip6Config property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn ip6_config(
         &self,
     ) -> zbus::Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>;
 
     /// IpTimeout property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn ip_timeout(&self) -> zbus::Result<u32>;
 
     /// Multiplexed property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn multiplexed(&self) -> zbus::Result<bool>;
 
     /// ProfileId property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn profile_id(&self) -> zbus::Result<i32>;
 
     /// Properties property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn properties(
         &self,
     ) -> zbus::Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>;
 
     /// ReloadStatsSupported property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn reload_stats_supported(&self) -> zbus::Result<bool>;
 
     /// Stats property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn stats(&self) -> zbus::Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>;
 
     /// Suspended property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn suspended(&self) -> zbus::Result<bool>;
 }

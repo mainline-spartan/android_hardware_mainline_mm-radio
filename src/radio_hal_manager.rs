@@ -31,11 +31,9 @@ use android_hardware_radio_network::aidl::android::hardware::radio::network::IRa
 use android_hardware_radio_sim::aidl::android::hardware::radio::sim::IRadioSim::*;
 use android_hardware_radio_voice::aidl::android::hardware::radio::voice::IRadioVoice::*;
 
-use async_std::{
-    stream::StreamExt,
-    sync::RwLock,
-    task::{block_on, spawn},
-};
+use crate::utils::binder_async::{block_on, spawn};
+use futures::StreamExt;
+use tokio::sync::RwLock;
 
 use futures::{select, FutureExt};
 use log::info;
@@ -134,7 +132,7 @@ pub(crate) fn bind_modems(rhm: &Arc<RadioHalManager>) -> Result<(), Error> {
 
             let modem_proxy = {
                 let builder = ModemProxy::builder(connection);
-                block_on(builder.path(path.to_string())?.build())?
+                block_on(builder.path(path.to_string()).build())?
             };
 
             RadioDataShared::bind(&feb.radio_data_shared, &modem_proxy)?;
@@ -187,8 +185,8 @@ fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Resul
 
                 let omproxy = block_on(
                     ObjectManagerProxy::builder(&connection)
-                        .destination("org.freedesktop.ModemManager1")?
-                        .path("/org/freedesktop/ModemManager1")?
+                        .destination("org.freedesktop.ModemManager1")
+                        .path("/org/freedesktop/ModemManager1")
                         .build(),
                 )?;
 
@@ -239,8 +237,7 @@ fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Resul
                                 continue;
                             }
                             let mut objects = rhm.objects.lock().map_err(|_| Error::poisoned())?;
-                            let path = e.path().ok_or(Error::noneopt())?.to_string();
-                            let index = objects.iter().position(|x| x == &path);
+                            let index = objects.iter().position(|x| x == path.as_str());
                             if let Some(index) = index {
                                 objects.remove(index);
                             }
@@ -257,7 +254,7 @@ fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Resul
             if let Err(err) = result {
                 err.log();
                 info!("Failed to subscribe to modemmanager events. Retry in 10s.");
-                async_std::task::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
                 continue;
             };
             break;

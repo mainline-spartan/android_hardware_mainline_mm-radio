@@ -10,15 +10,14 @@
 //! section of the zbus documentation.
 //!
 
-use zbus::dbus_proxy;
+use zbus::proxy;
 
-#[dbus_proxy(
+#[proxy(
     default_service = "org.freedesktop.ModemManager1",
     interface = "org.freedesktop.ModemManager1.Modem.Firmware",
-    assume_defaults = true,
-    gen_blocking = false
+    assume_defaults = true
 )]
-trait Firmware {
+pub trait Firmware {
     /// List method
     fn list(
         &self,
@@ -28,7 +27,7 @@ trait Firmware {
     fn select(&self, uniqueid: &str) -> zbus::Result<()>;
 
     /// UpdateSettings property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn update_settings(
         &self,
     ) -> zbus::Result<(u32, std::collections::HashMap<String, zbus::zvariant::OwnedValue>)>;

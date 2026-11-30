@@ -35,10 +35,8 @@ use android_hardware_radio_network::aidl::android::hardware::radio::network::{
     WcdmaSignalStrength::*,
 };
 
-use async_std::{
-    sync::RwLock,
-    task::{block_on, spawn},
-};
+use crate::utils::binder_async::{block_on, spawn};
+use tokio::sync::RwLock;
 use binder::{BinderFeatures, Strong};
 use futures::{select, FutureExt, StreamExt};
 use log::{info, warn};
@@ -582,12 +580,12 @@ impl RadioNetworkShared {
         {
             let mut shared = block_on(shared_in.write());
             shared.modem_proxy = Some(modem_proxy.clone());
-            let conn = modem_proxy.connection();
-            let modem_path = modem_proxy.path().to_string();
+            let conn = modem_proxy.inner().connection();
+            let modem_path = modem_proxy.inner().path().to_string();
             shared.modem_3gpp_proxy =
-                Some(block_on(Modem3gppProxy::builder(conn).path(modem_path.clone())?.build())?);
+                Some(block_on(Modem3gppProxy::builder(conn).path(modem_path.clone()).build())?);
             shared.signal_proxy =
-                Some(block_on(SignalProxy::builder(conn).path(modem_path)?.build())?);
+                Some(block_on(SignalProxy::builder(conn).path(modem_path).build())?);
             shared.signal_strength = empty_signal_strength();
             shared.modem_bound = true;
         }

@@ -10,15 +10,14 @@
 //! section of the zbus documentation.
 //!
 
-use zbus::dbus_proxy;
+use zbus::proxy;
 
-#[dbus_proxy(
+#[proxy(
     default_service = "org.freedesktop.ModemManager1",
     interface = "org.freedesktop.ModemManager1.Modem.Modem3gpp.ProfileManager",
-    assume_defaults = true,
-    gen_blocking = false
+    assume_defaults = true
 )]
-trait ProfileManager {
+pub trait ProfileManager {
     /// Delete method
     fn delete(
         &self,
@@ -37,10 +36,10 @@ trait ProfileManager {
     ) -> zbus::Result<std::collections::HashMap<String, zbus::zvariant::OwnedValue>>;
 
     /// Updated signal
-    #[dbus_proxy(signal)]
+    #[zbus(signal)]
     fn updated(&self) -> zbus::Result<()>;
 
     /// IndexField property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn index_field(&self) -> zbus::Result<String>;
 }

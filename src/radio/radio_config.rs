@@ -15,7 +15,7 @@ use android_hardware_radio_config::aidl::android::hardware::radio::config::{
     SimPortInfo::*, SimSlotStatus::*, SlotPortMapping::*,
 };
 use android_hardware_radio_sim::aidl::android::hardware::radio::sim::CardStatus::STATE_PRESENT;
-use async_std::sync::RwLock;
+use tokio::sync::RwLock;
 use binder::{BinderFeatures, Strong};
 use log::info;
 use std::sync::Arc;

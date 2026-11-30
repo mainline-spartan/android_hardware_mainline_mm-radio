@@ -39,11 +39,10 @@ use android_hardware_radio_messaging::aidl::android::hardware::radio::messaging:
     SmsAcknowledgeFailCause::*, SmsWriteArgs::*,
 };
 
-use async_std::{
-    channel::Sender,
-    future::timeout,
-    sync::{Mutex, RwLock},
-    task::{block_on, spawn},
+use crate::utils::binder_async::{block_on, spawn};
+use tokio::{
+    sync::{mpsc::Sender, Mutex, RwLock},
+    time::timeout,
 };
 use binder::{BinderFeatures, Strong};
 use futures::{select, FutureExt, StreamExt};
@@ -143,12 +142,12 @@ impl RadioMessagingShared {
         {
             let mut shared = block_on(shared_in.write());
             shared.modem_proxy = Some(modem_proxy.clone());
-            let conn = modem_proxy.connection();
-            let path = modem_proxy.path().to_string();
+            let conn = modem_proxy.inner().connection();
+            let path = modem_proxy.inner().path().to_string();
             shared.messaging_proxy =
-                Some(block_on(MessagingProxy::builder(conn).path(path.clone())?.build())?);
+                Some(block_on(MessagingProxy::builder(conn).path(path.clone()).build())?);
             shared.cb_proxy =
-                block_on(CellBroadcastProxy::builder(conn).path(path)?.build()).ok();
+                block_on(CellBroadcastProxy::builder(conn).path(path).build()).ok();
             shared.memory_available = true;
             shared.modem_bound = true;
         }
@@ -254,9 +253,9 @@ impl RadioMessagingShared {
         let shared = shared_in.read().await;
         let messages = shared.messaging_proxy.as_ref().ok_or(Error::noneopt())?.messages().await?;
 
-        let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.connection();
+        let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
         for path in messages {
-            let sms_proxy = SmsProxy::builder(conn).path(path.clone())?.build().await?;
+            let sms_proxy = SmsProxy::builder(conn).path(path.clone()).build().await?;
             let state = sms_proxy.state().await?;
             if state == RECEIVED || state == RECEIVING {
                 spawn(Self::handle_message_received(shared_in.clone(), path));
@@ -272,14 +271,14 @@ impl RadioMessagingShared {
             let Some(cb) = shared.cb_proxy.clone() else {
                 return Ok(());
             };
-            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.connection().clone();
+            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection().clone();
             (cb, conn)
         };
         let Ok(cbms) = cb_proxy.list().await else {
             return Ok(());
         };
         for path in cbms {
-            if let Ok(cbm_proxy) = CbmProxy::builder(&conn).path(path.clone())?.build().await {
+            if let Ok(cbm_proxy) = CbmProxy::builder(&conn).path(path.clone()).build().await {
                 if let Ok(state) = cbm_proxy.state().await {
                     if state == mm_cbm_state::RECEIVED || state == mm_cbm_state::RECEIVING {
                         spawn(Self::handle_cbm_received(shared_in.clone(), path));
@@ -323,10 +322,10 @@ impl RadioMessagingShared {
             if ind.is_none() {
                 drop(shared);
                 info!("No IRadio callbacks registered when reporting SMS: {path}, retry in 5 seconds...");
-                async_std::task::sleep(Duration::from_secs(5)).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
             }
-            let (sms_processed, wait_sms_processed) = async_std::channel::bounded::<bool>(1);
+            let (sms_processed, mut wait_sms_processed) = tokio::sync::mpsc::channel::<bool>(1);
             shared.incoming_sms_confirmation = Some(sms_processed);
             let ind = ind.ok_or(Error::noneopt())?;
             if is_status_report {
@@ -336,8 +335,7 @@ impl RadioMessagingShared {
             }
             drop(shared);
 
-            let fut = wait_sms_processed.into_future();
-            let result = timeout(Duration::from_secs(5), fut).await;
+            let result = timeout(Duration::from_secs(5), wait_sms_processed.recv()).await;
             if result.is_err() {
                 error!("Timeout accepting incoming SMS: {path}");
                 continue;
@@ -365,8 +363,8 @@ impl RadioMessagingShared {
 
         let sms_proxy = {
             let shared = shared_in.read().await;
-            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.connection();
-            SmsProxy::builder(conn).path(path.clone())?.build().await?
+            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
+            SmsProxy::builder(conn).path(path.clone()).build().await?
         };
 
         info!("New SMS message receiving: {path}");
@@ -451,8 +449,8 @@ impl RadioMessagingShared {
 
         let cbm_proxy = {
             let shared = shared_in.read().await;
-            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.connection();
-            CbmProxy::builder(conn).path(path.clone())?.build().await?
+            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
+            CbmProxy::builder(conn).path(path.clone()).build().await?
         };
 
         match cbm_proxy.state().await? {
@@ -630,8 +628,8 @@ impl RadioMessaging {
 
             let path = messaging_proxy.create(sms_props).await?;
             info!("SMS created at {}", path.to_string());
-            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.connection();
-            let sms_proxy = SmsProxy::builder(conn).path(path)?.build().await?;
+            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
+            let sms_proxy = SmsProxy::builder(conn).path(path).build().await?;
             let shared_c = self.shared.clone();
             spawn(async move {
                 let result: Result<(), Error> = async {
@@ -935,8 +933,8 @@ impl IRadioMessagingAsyncServer for RadioMessaging {
             }
 
             let path = messaging_proxy.create(sms_props).await?;
-            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.connection();
-            let sms_proxy = SmsProxy::builder(conn).path(path.clone())?.build().await?;
+            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
+            let sms_proxy = SmsProxy::builder(conn).path(path.clone()).build().await?;
             sms_proxy.store(mm_sms_storage::SM).await?;
 
             let index = path

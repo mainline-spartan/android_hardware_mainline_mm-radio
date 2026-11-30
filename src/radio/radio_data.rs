@@ -20,10 +20,10 @@ use android_hardware_radio_data::aidl::android::hardware::radio::data::{
     LinkAddress::*, PdpProtocolType::*, SetupDataCallResult::*, SliceInfo::*,
     TrafficDescriptor::*,
 };
-use async_std::sync::RwLock;
-use async_std::task::block_on;
+use crate::utils::binder_async::block_on;
+use tokio::sync::RwLock;
 use binder::{BinderFeatures, Strong};
-use log::{error, info, warn};
+use log::{info, warn};
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::Arc;
@@ -195,10 +195,12 @@ impl IRadioDataAsyncServer for RadioData {
         };
         if let (Some(mp), Some(bearer)) = (mp, removed) {
             teardown_interface(&bearer.ifname);
-            if let Ok(bp) = BearerProxy::builder(mp.connection()).path(bearer.bearer_path.clone()) {
-                if let Ok(bp) = bp.build().await {
-                    let _ = bp.disconnect().await;
-                }
+            if let Ok(bp) = BearerProxy::builder(mp.inner().connection())
+                .path(bearer.bearer_path.clone())
+                .build()
+                .await
+            {
+                let _ = bp.disconnect().await;
             }
             let _ = mp.delete_bearer(&bearer.bearer_path.as_ref()).await;
         }
@@ -333,23 +335,14 @@ impl IRadioDataAsyncServer for RadioData {
             }
         };
 
-        let bp = match BearerProxy::builder(mp.connection()).path(bearer_path.clone()) {
-            Ok(b) => match b.build().await {
-                Ok(bp) => bp,
-                Err(e) => {
-                    error!("setupDataCall: BearerProxy build failed: {}", e);
-                    let _ = mp.delete_bearer(&bearer_path.as_ref()).await;
-                    let fail = SetupDataCallResult {
-                        cause: DataCallFailCause::ERROR_UNSPECIFIED,
-                        suggestedRetryTime: 5000,
-                        cid: -1,
-                        ..Default::default()
-                    };
-                    return okay!(&self, serial, setupDataCallResponse, &fail);
-                }
-            },
+        let bp = match BearerProxy::builder(mp.inner().connection())
+            .path(bearer_path.clone())
+            .build()
+            .await
+        {
+            Ok(bp) => bp,
             Err(e) => {
-                error!("setupDataCall: BearerProxy builder failed: {}", e);
+                error!("setupDataCall: BearerProxy build failed: {}", e);
                 let _ = mp.delete_bearer(&bearer_path.as_ref()).await;
                 let fail = SetupDataCallResult {
                     cause: DataCallFailCause::ERROR_UNSPECIFIED,

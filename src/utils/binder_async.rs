@@ -15,11 +15,39 @@
  * limitations under the License.
  */
 
-use async_std::task::{block_on, spawn_blocking};
 use binder::binder_impl::BinderAsyncRuntime;
 use binder::{BinderAsyncPool, BoxFuture, StatusCode};
 use std::future::Future;
+use std::sync::OnceLock;
+use tokio::runtime::Runtime;
 
+pub fn runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap_or_else(|e| panic!("Failed to create Tokio runtime: {e}"))
+    })
+}
+
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(future))
+    } else {
+        runtime().block_on(future)
+    }
+}
+
+pub fn spawn<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    runtime().spawn(future)
+}
+
+#[allow(dead_code)]
 pub enum Async {}
 
 impl BinderAsyncPool for Async {
@@ -36,27 +64,21 @@ impl BinderAsyncPool for Async {
         E: From<StatusCode>,
     {
         if binder::is_handling_transaction() {
-            // We are currently on the thread pool for a binder server, so we should execute the
-            // transaction on the current thread so that the binder kernel driver is able to apply
-            // its deadlock prevention strategy to the sub-call.
-            //
-            // This shouldn't cause issues with blocking the thread as only one task will run in a
-            // call to `block_on`, so there aren't other tasks to block.
             let result = spawn_me();
             Box::pin(after_spawn(result))
         } else {
-            let handle = spawn_blocking(spawn_me);
+            let handle = runtime().spawn_blocking(spawn_me);
             Box::pin(async move {
-                // The `is_panic` branch is not actually reachable in Android as we compile
-                // with `panic = abort`.
-                let res = handle.await;
-                after_spawn(res).await
+                match handle.await {
+                    Ok(res) => after_spawn(res).await,
+                    Err(_) => Err(StatusCode::UNKNOWN_ERROR.into()),
+                }
             })
         }
     }
 }
 
-/// Wrapper around Tokio runtime types for providing a runtime to a binder server.
+/// Wrapper around Tokio runtime for providing a runtime to a binder server.
 pub struct AsyncStdRuntime;
 
 impl BinderAsyncRuntime for AsyncStdRuntime {

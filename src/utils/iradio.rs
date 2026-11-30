@@ -153,10 +153,7 @@ macro_rules! declare_async_iradio {
                 $stbn::new_async_binder(
                     obj,
                     crate::utils::binder_async::AsyncStdRuntime,
-                    binder::BinderFeatures {
-                        set_requesting_sid: true,
-                        ..BinderFeatures::default()
-                    },
+                    BinderFeatures::default(),
                 )
             }
         }

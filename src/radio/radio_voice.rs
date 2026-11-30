@@ -24,11 +24,8 @@ use android_hardware_radio_voice::aidl::android::hardware::radio::voice::{
     LastCallFailCauseInfo::*, TtyMode::*, UssdModeType::*,
 };
 
-use async_std::{
-    channel::Sender,
-    sync::RwLock,
-    task::{block_on, spawn},
-};
+use crate::utils::binder_async::{block_on, spawn};
+use tokio::sync::{mpsc::Sender, RwLock};
 use binder::{BinderFeatures, Strong};
 use futures::{select, FutureExt, StreamExt};
 use log::info;
@@ -73,9 +70,9 @@ impl Call {
         path: &str,
         conn: Connection,
     ) -> Result<Self, Error> {
-        let (stop_monitoring, stop_monitoring_rx) = async_std::channel::bounded(1);
+        let (stop_monitoring, stop_monitoring_rx) = tokio::sync::mpsc::channel(1);
 
-        let proxy = CallProxy::builder(&conn).path(path.to_string())?.build().await?;
+        let proxy = CallProxy::builder(&conn).path(path.to_string()).build().await?;
         let call = Call { proxy, stop_monitoring };
 
         let call_state = call.proxy.state().await?;
@@ -107,7 +104,7 @@ impl Call {
                                 break;
                             }
                         },
-                        _ = stop.next().fuse() => break,
+                        _ = stop.recv().fuse() => break,
                         complete => break,
                     };
                 }
@@ -137,7 +134,7 @@ impl Call {
     }
 
     fn get_index(&self) -> Result<i32, Error> {
-        let path = self.proxy.path().as_str();
+        let path = self.proxy.inner().path().as_str();
         Ok(path.split('/').last().ok_or(Error::noneopt())?.parse()?)
     }
 }
@@ -151,11 +148,11 @@ impl RadioVoiceShared {
         {
             let mut shared = block_on(shared_in.write());
             shared.modem_proxy = Some(modem_proxy.clone());
-            let conn = modem_proxy.connection();
-            let path = modem_proxy.path().to_string();
+            let conn = modem_proxy.inner().connection();
+            let path = modem_proxy.inner().path().to_string();
             shared.ussd_proxy =
-                Some(block_on(UssdProxy::builder(conn).path(path.clone())?.build())?);
-            shared.voice_proxy = Some(block_on(VoiceProxy::builder(conn).path(path)?.build())?);
+                Some(block_on(UssdProxy::builder(conn).path(path.clone()).build())?);
+            shared.voice_proxy = Some(block_on(VoiceProxy::builder(conn).path(path).build())?);
             shared.modem_bound = true;
             shared.calls = HashMap::new();
         }
@@ -177,6 +174,7 @@ impl RadioVoiceShared {
                             let path = path.ok_or(Error::noneopt())?;
                             Self::delete_call(&shared, path.args()?.call_path().to_string()).await.unwrap_or_else(|e| e.log());
                         },
+                        complete => break,
                     }
                 }
             
@@ -218,7 +216,7 @@ impl RadioVoiceShared {
             info!("Call already exists");
             return Ok(());
         }
-        let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.connection().clone();
+        let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection().clone();
         let call = Call::new(shared_in, &path, conn).await?;
         shared.calls.insert(path.clone(), call);
         info!("Call added: {:?}", path);
@@ -528,7 +526,7 @@ impl IRadioVoiceAsyncServer for RadioVoice {
                 ussd_proxy.initiate(ussd).await?
             };
             // Wait 100ms for the state to change
-            async_std::task::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let mode_type = match ussd_proxy.state().await? {
                 mm_modem_3gpp_ussd_session_state::IDLE => UssdModeType::NOTIFY,
                 mm_modem_3gpp_ussd_session_state::USER_RESPONSE => UssdModeType::REQUEST,

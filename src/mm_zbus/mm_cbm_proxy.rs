@@ -1,31 +1,30 @@
 //! # DBus interface proxy for: `org.freedesktop.ModemManager1.Cbm`
 
-use zbus::dbus_proxy;
+use zbus::proxy;
 
-#[dbus_proxy(
+#[proxy(
     default_service = "org.freedesktop.ModemManager1",
     interface = "org.freedesktop.ModemManager1.Cbm",
-    assume_defaults = true,
-    gen_blocking = false
+    assume_defaults = true
 )]
-trait Cbm {
+pub trait Cbm {
     /// State property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn state(&self) -> zbus::Result<u32>;
 
     /// Text property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn text(&self) -> zbus::Result<String>;
 
     /// Channel property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn channel(&self) -> zbus::Result<u32>;
 
     /// MessageCode property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn message_code(&self) -> zbus::Result<u32>;
 
     /// Update property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn update(&self) -> zbus::Result<u32>;
 }

@@ -9,23 +9,132 @@ license {
     visibility: [":__subpackages__"],
     license_kinds: [
         "SPDX-license-identifier-GPL-3.0-only",
+        "SPDX-license-identifier-Apache-2.0",
     ],
     license_text: [
         "LICENSE",
     ],
 }
 
-cc_prebuilt_binary {
-    name: "android.hardware.mm-radio-service",
+rust_defaults {
+    name: "mm_radio_aidl_v3_defaults",
+    edition: "2021",
+    features: ["std"],
+    flags: [
+        "-A",
+        "warnings",
+    ],
+    rustlibs: [
+        "libbinder_rs",
+        "libzerocopy",
+    ],
+    proc_macros: [
+        "libasync_trait",
+    ],
     vendor: true,
+}
+
+rust_library {
+    name: "libandroid_hardware_radio_v3_mm_radio",
+    defaults: ["mm_radio_aidl_v3_defaults"],
+    crate_name: "android_hardware_radio",
+    crate_root: "rust-dep/android_hardware_radio_V3/src/lib.rs",
+}
+
+rust_library {
+    name: "libandroid_hardware_radio_config_v3_mm_radio",
+    defaults: ["mm_radio_aidl_v3_defaults"],
+    crate_name: "android_hardware_radio_config",
+    crate_root: "rust-dep/android_hardware_radio_config_V3/src/lib.rs",
+    rustlibs: ["libandroid_hardware_radio_v3_mm_radio"],
+}
+
+rust_library {
+    name: "libandroid_hardware_radio_data_v3_mm_radio",
+    defaults: ["mm_radio_aidl_v3_defaults"],
+    crate_name: "android_hardware_radio_data",
+    crate_root: "rust-dep/android_hardware_radio_data_V3/src/lib.rs",
+    rustlibs: [
+        "libandroid_hardware_radio_v3_mm_radio",
+        "libandroid_hardware_radio_config_v3_mm_radio",
+    ],
+}
+
+rust_library {
+    name: "libandroid_hardware_radio_messaging_v3_mm_radio",
+    defaults: ["mm_radio_aidl_v3_defaults"],
+    crate_name: "android_hardware_radio_messaging",
+    crate_root: "rust-dep/android_hardware_radio_messaging_V3/src/lib.rs",
+    rustlibs: ["libandroid_hardware_radio_v3_mm_radio"],
+}
+
+rust_library {
+    name: "libandroid_hardware_radio_modem_v3_mm_radio",
+    defaults: ["mm_radio_aidl_v3_defaults"],
+    crate_name: "android_hardware_radio_modem",
+    crate_root: "rust-dep/android_hardware_radio_modem_V3/src/lib.rs",
+    rustlibs: ["libandroid_hardware_radio_v3_mm_radio"],
+}
+
+rust_library {
+    name: "libandroid_hardware_radio_network_v3_mm_radio",
+    defaults: ["mm_radio_aidl_v3_defaults"],
+    crate_name: "android_hardware_radio_network",
+    crate_root: "rust-dep/android_hardware_radio_network_V3/src/lib.rs",
+    rustlibs: [
+        "libandroid_hardware_radio_v3_mm_radio",
+        "libandroid_hardware_radio_config_v3_mm_radio",
+    ],
+}
+
+rust_library {
+    name: "libandroid_hardware_radio_sim_v3_mm_radio",
+    defaults: ["mm_radio_aidl_v3_defaults"],
+    crate_name: "android_hardware_radio_sim",
+    crate_root: "rust-dep/android_hardware_radio_sim_V3/src/lib.rs",
+    rustlibs: [
+        "libandroid_hardware_radio_v3_mm_radio",
+        "libandroid_hardware_radio_config_v3_mm_radio",
+    ],
+}
+
+rust_library {
+    name: "libandroid_hardware_radio_voice_v3_mm_radio",
+    defaults: ["mm_radio_aidl_v3_defaults"],
+    crate_name: "android_hardware_radio_voice",
+    crate_root: "rust-dep/android_hardware_radio_voice_V3/src/lib.rs",
+    rustlibs: ["libandroid_hardware_radio_v3_mm_radio"],
+}
+
+rust_binary {
+    name: "android.hardware.mm-radio-service",
+    crate_name: "mm_radio_service",
+    srcs: ["src/main.rs"],
+    edition: "2021",
+    vendor: true,
+    prefer_rlib: true,
     relative_install_path: "hw",
-    srcs: ["prebuilt/android.hardware.mm-radio-service"],
     init_rc: ["android.hardware.radio.rc"],
     vintf_fragments: ["android.hardware.radio.xml"],
-    strip: {
-        none: true,
-    },
-    check_elf_files: false,
+    rustlibs: [
+        "libandroid_hardware_radio_config_v3_mm_radio",
+        "libandroid_hardware_radio_data_v3_mm_radio",
+        "libandroid_hardware_radio_messaging_v3_mm_radio",
+        "libandroid_hardware_radio_modem_v3_mm_radio",
+        "libandroid_hardware_radio_network_v3_mm_radio",
+        "libandroid_hardware_radio_sim_v3_mm_radio",
+        "libandroid_hardware_radio_v3_mm_radio",
+        "libandroid_hardware_radio_voice_v3_mm_radio",
+        "libandroid_logger",
+        "libbinder_rs",
+        "libfutures",
+        "liblog_rust",
+        "libtokio",
+        "libzbus_mm_radio",
+    ],
+    proc_macros: [
+        "libasync_trait",
+    ],
 }
 
 prebuilt_etc {

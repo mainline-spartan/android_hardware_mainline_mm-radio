@@ -10,15 +10,14 @@
 //! section of the zbus documentation.
 //!
 
-use zbus::dbus_proxy;
+use zbus::proxy;
 
-#[dbus_proxy(
+#[proxy(
     default_service = "org.freedesktop.ModemManager1",
     interface = "org.freedesktop.ModemManager1.Modem.ModemCdma",
-    assume_defaults = true,
-    gen_blocking = false
+    assume_defaults = true
 )]
-trait ModemCdma {
+pub trait ModemCdma {
     /// Activate method
     fn activate(&self, carrier_code: &str) -> zbus::Result<()>;
 
@@ -29,7 +28,7 @@ trait ModemCdma {
     ) -> zbus::Result<()>;
 
     /// ActivationStateChanged signal
-    #[dbus_proxy(signal)]
+    #[zbus(signal)]
     fn activation_state_changed(
         &self,
         activation_state: u32,
@@ -38,30 +37,30 @@ trait ModemCdma {
     ) -> zbus::Result<()>;
 
     /// ActivationState property
-    #[dbus_proxy(property, name = "activation_state")]
+    #[zbus(property, name = "activation_state")]
     fn activation_state_prop(&self) -> zbus::Result<u32>;
 
     /// Cdma1xRegistrationState property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn cdma1x_registration_state(&self) -> zbus::Result<u32>;
 
     /// Esn property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn esn(&self) -> zbus::Result<String>;
 
     /// EvdoRegistrationState property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn evdo_registration_state(&self) -> zbus::Result<u32>;
 
     /// Meid property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn meid(&self) -> zbus::Result<String>;
 
     /// Nid property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn nid(&self) -> zbus::Result<u32>;
 
     /// Sid property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn sid(&self) -> zbus::Result<u32>;
 }

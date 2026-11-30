@@ -1,14 +1,13 @@
 //! # DBus interface proxy for: `org.freedesktop.ModemManager1.Modem.CellBroadcast`
 
-use zbus::dbus_proxy;
+use zbus::proxy;
 
-#[dbus_proxy(
+#[proxy(
     default_service = "org.freedesktop.ModemManager1",
     interface = "org.freedesktop.ModemManager1.Modem.CellBroadcast",
-    assume_defaults = true,
-    gen_blocking = false
+    assume_defaults = true
 )]
-trait CellBroadcast {
+pub trait CellBroadcast {
     /// List method
     fn list(&self) -> zbus::Result<Vec<zbus::zvariant::OwnedObjectPath>>;
 
@@ -19,18 +18,18 @@ trait CellBroadcast {
     fn set_channels(&self, channels: &[(u32, u32)]) -> zbus::Result<()>;
 
     /// Added signal
-    #[dbus_proxy(signal)]
+    #[zbus(signal)]
     fn added(&self, path: zbus::zvariant::ObjectPath<'_>) -> zbus::Result<()>;
 
     /// Deleted signal
-    #[dbus_proxy(signal)]
+    #[zbus(signal)]
     fn deleted(&self, path: zbus::zvariant::ObjectPath<'_>) -> zbus::Result<()>;
 
     /// CellBroadcasts property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn cell_broadcasts(&self) -> zbus::Result<Vec<zbus::zvariant::OwnedObjectPath>>;
 
     /// Channels property
-    #[dbus_proxy(property)]
+    #[zbus(property)]
     fn channels(&self) -> zbus::Result<Vec<(u32, u32)>>;
 }

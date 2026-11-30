@@ -10,15 +10,14 @@
 //! section of the zbus documentation.
 //!
 
-use zbus::dbus_proxy;
+use zbus::proxy;
 
-#[dbus_proxy(
+#[proxy(
     default_service = "org.freedesktop.ModemManager1",
     interface = "org.freedesktop.ModemManager1.Modem.Simple",
-    assume_defaults = true,
-    gen_blocking = false
+    assume_defaults = true
 )]
-trait Simple {
+pub trait Simple {
     /// Connect method
     fn connect(
         &self,

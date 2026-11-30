@@ -25,7 +25,8 @@ use android_hardware_radio_sim::aidl::android::hardware::radio::sim::{
     SelectUiccSub::*, SimApdu::*, SimLockMultiSimPolicy::*,
 };
 
-use async_std::{sync::RwLock, task::block_on};
+use crate::utils::binder_async::{block_on, spawn};
+use tokio::sync::RwLock;
 use binder::{BinderFeatures, Strong};
 use log::info;
 use std::sync::Arc;
@@ -62,10 +63,10 @@ impl RadioSimShared {
             let mut shared = block_on(shared_in.write());
             shared.modem_bound = true;
             shared.modem_proxy = Some(modem_proxy.clone());
-            let conn = modem_proxy.connection();
+            let conn = modem_proxy.inner().connection();
             let sim_path = block_on(modem_proxy.sim());
             if let Ok(sim_path) = sim_path {
-                shared.sim_proxy = Some(block_on(SimProxy::builder(conn).path(sim_path)?.build())?);
+                shared.sim_proxy = Some(block_on(SimProxy::builder(conn).path(sim_path).build())?);
             }
         }
         /* Notify framework */
@@ -340,7 +341,7 @@ impl IRadioSimAsyncServer for RadioSim {
         match sim_proxy.send_pin(pin).await {
             Ok(()) => {
                 if let Some(mp) = modem_proxy {
-                    async_std::task::spawn(async move {
+                    spawn(async move {
                         let _ = mp.enable(true).await;
                     });
                 }
@@ -394,7 +395,7 @@ impl IRadioSimAsyncServer for RadioSim {
         match sim_proxy.send_puk(puk, pin).await {
             Ok(()) => {
                 if let Some(mp) = modem_proxy {
-                    async_std::task::spawn(async move {
+                    spawn(async move {
                         let _ = mp.enable(true).await;
                     });
                 }
