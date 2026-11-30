@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT
+
+package {
+    default_applicable_licenses: ["hardware_mainline_mm_radio_third_party_license"],
+}
+
+license {
+    name: "hardware_mainline_mm_radio_third_party_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-MIT",
+        "SPDX-license-identifier-Apache-2.0",
+    ],
+    license_text: [
+        "endi/LICENSE-MIT",
+        "ordered-stream/LICENSE-MIT",
+        "ordered-stream/LICENSE-APACHE",
+        "zbus/LICENSE",
+        "zbus_macros/LICENSE",
+        "zbus_utils/LICENSE",
+        "zcheapstr/LICENSE",
+        "zruntime/LICENSE",
+    ],
+}
+
+rust_library {
+    name: "libendi_mm_radio",
+    crate_name: "endi",
+    cargo_env_compat: true,
+    cargo_pkg_version: "1.1.1",
+    crate_root: "endi/src/lib.rs",
+    edition: "2021",
+    features: ["std"],
+    vendor: true,
+}
+
+rust_library {
+    name: "libzcheapstr_mm_radio",
+    crate_name: "zcheapstr",
+    cargo_env_compat: true,
+    cargo_pkg_version: "1.2.0",
+    crate_root: "zcheapstr/src/lib.rs",
+    edition: "2024",
+    features: ["serde"],
+    rustlibs: [
+        "libserde",
+    ],
+    vendor: true,
+}
+
+rust_library {
+    name: "libordered_stream_mm_radio",
+    crate_name: "ordered_stream",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.2.0",
+    crate_root: "ordered-stream/src/lib.rs",
+    edition: "2018",
+    rustlibs: [
+        "libfutures_core",
+        "libpin_project_lite",
+    ],
+    vendor: true,
+}
+
+rust_library {
+    name: "libzruntime_mm_radio",
+    crate_name: "zruntime",
+    cargo_env_compat: true,
+    cargo_pkg_version: "0.2.2",
+    crate_root: "zruntime/src/lib.rs",
+    edition: "2024",
+    features: [
+        "broadcast",
+        "event",
+        "lock",
+        "unblock",
+    ],
+    rustlibs: [
+        "libfutures_core",
+        "libfutures_io",
+    ],
+    vendor: true,
+}
+
+rust_library_host {
+    name: "libzbus_utils_mm_radio_host",
+    crate_name: "zbus_utils",
+    compile_multilib: "first",
+    cargo_env_compat: true,
+    cargo_pkg_version: "6.1.0",
+    crate_root: "zbus_utils/src/lib.rs",
+    edition: "2024",
+    features: ["derive"],
+    rustlibs: [
+        "libproc_macro2",
+        "libquote",
+        "libserde",
+        "libsyn",
+        "libwinnow",
+    ],
+    proc_macros: [
+        "libserde_derive",
+    ],
+}
+
+rust_library {
+    name: "libzbus_utils_mm_radio",
+    crate_name: "zbus_utils",
+    cargo_env_compat: true,
+    cargo_pkg_version: "6.1.0",
+    crate_root: "zbus_utils/src/lib.rs",
+    edition: "2024",
+    rustlibs: [
+        "libserde",
+        "libwinnow",
+    ],
+    proc_macros: [
+        "libserde_derive",
+    ],
+    vendor: true,
+}
+
+rust_proc_macro {
+    name: "libzbus_macros_mm_radio",
+    crate_name: "zbus_macros",
+    cargo_env_compat: true,
+    cargo_pkg_version: "6.2.1",
+    crate_root: "zbus_macros/src/lib.rs",
+    edition: "2024",
+    features: [
+        "comms",
+        "proxy",
+    ],
+    rustlibs: [
+        "libproc_macro2",
+        "libquote",
+        "libsyn",
+        "libzbus_utils_mm_radio_host",
+    ],
+}
+
+rust_library {
+    name: "libzbus_mm_radio",
+    crate_name: "zbus",
+    cargo_env_compat: true,
+    cargo_pkg_version: "6.2.1",
+    crate_root: "zbus/src/lib.rs",
+    edition: "2024",
+    features: [
+        "comms",
+        "proxy",
+        "tokio",
+        "tokio-multithread",
+        "uuid",
+    ],
+    rustlibs: [
+        "libbitflags",
+        "libendi_mm_radio",
+        "libfutures_core",
+        "libhex",
+        "liblibc",
+        "libordered_stream_mm_radio",
+        "librustix",
+        "libserde",
+        "libsocket2",
+        "libtokio",
+        "libuuid",
+        "libwinnow",
+        "libzbus_utils_mm_radio",
+        "libzcheapstr_mm_radio",
+        "libzruntime_mm_radio",
+    ],
+    proc_macros: [
+        "libasync_trait",
+        "libserde_derive",
+        "libserde_repr",
+        "libzbus_macros_mm_radio",
+    ],
+    vendor: true,
+}
