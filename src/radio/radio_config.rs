@@ -65,11 +65,15 @@ impl IRadioConfigAsyncServer for RadioConfig {
         entry_check!(&self, serial, getPhoneCapabilityResponse, &Default::default());
         let pc = PhoneCapability {
             isInternetLingeringSupported: false,
-            maxActiveData: 0,
-            maxActiveInternetData: 0,
+            maxActiveData: 1,
+            maxActiveInternetData: 1,
+            maxActiveVoice: 1,
             logicalModemIds: vec![0],
         };
         resp!(&self).getPhoneCapabilityResponse(&resp_ok(serial), &pc)
+    }
+    async fn getSimultaneousCallingSupport(&self, serial: i32) -> binder::Result<()> {
+        not_implemented!(&self, serial, getSimultaneousCallingSupportResponse, &[])
     }
     async fn setNumOfLiveModems(&self, serial: i32, _num_of_live_modems: i8) -> binder::Result<()> {
         not_implemented!(&self, serial, setNumOfLiveModemsResponse)
@@ -95,7 +99,7 @@ impl IRadioConfigAsyncServer for RadioConfig {
         shared.slot_status = vec![SimSlotStatus {
             cardState: STATE_PRESENT,
             portInfo: vec![SimPortInfo {
-                iccId: "8938003992840681512F".to_string(),
+                iccId: String::new(),
                 logicalSlotId: 0,
                 portActive: true,
             }],

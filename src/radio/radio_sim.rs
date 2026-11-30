@@ -155,17 +155,35 @@ impl IRadioSimAsyncServer for RadioSim {
     async fn getIccCardStatus(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getIccCardStatusResponse, &def());
 
-        let cs: Result<CardStatus, Error> = try {
+        let cs: Result<CardStatus, Error> = async {
             let shared = shared!(&self);
             let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
-            CardStatus {
+            let unlock_req = if let Some(mp) = &shared.modem_proxy {
+                mp.unlock_required().await.unwrap_or(1)
+            } else {
+                1
+            };
+            // MMModemLock: 1 = NONE, 2 = SIM_PIN, 3 = SIM_PIN2, 4 = SIM_PUK
+            let (app_state, pin1_state) = match unlock_req {
+                2 => (APP_STATE_PIN, PinState::ENABLED_NOT_VERIFIED),
+                4 => (APP_STATE_PUK, PinState::ENABLED_BLOCKED),
+                _ => {
+                    let imsi = sim_proxy.imsi().await.unwrap_or_default();
+                    if imsi.is_empty() {
+                        (APP_STATE_DETECTED, PinState::ENABLED_VERIFIED)
+                    } else {
+                        (APP_STATE_READY, PinState::ENABLED_VERIFIED)
+                    }
+                }
+            };
+            Ok(CardStatus {
                 cardState: if sim_proxy.active().await? { STATE_PRESENT } else { STATE_ABSENT },
                 universalPinState: PinState::UNKNOWN,
                 applications: if shared.card_power_state == CardPowerState::POWER_UP {
                     vec![AppStatus {
                         appType: APP_TYPE_USIM,
-                        appState: APP_STATE_READY,
-                        pin1: PinState::UNKNOWN,
+                        appState: app_state,
+                        pin1: pin1_state,
                         pin2: PinState::UNKNOWN,
                         ..Default::default()
                     }]
@@ -178,18 +196,18 @@ impl IRadioSimAsyncServer for RadioSim {
                 iccid: sim_proxy.sim_identifier().await?.to_string(),
                 eid: sim_proxy.eid().await?,
                 ..Default::default()
-            }
-        };
+            })
+        }.await;
         let cs = cs?;
         okay!(&self, serial, getIccCardStatusResponse, &cs)
     }
     async fn getImsiForApp(&self, serial: i32, _aid: &str) -> binder::Result<()> {
         entry_check!(&self, serial, getImsiForAppResponse, "");
-        let imsi: Result<String, Error> = try {
+        let imsi: Result<String, Error> = async {
             let shared = shared!(&self);
             let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
-            sim_proxy.imsi().await?
-        };
+                Ok(sim_proxy.imsi().await?)
+            }.await;
         let imsi = imsi?;
         okay!(&self, serial, getImsiForAppResponse, imsi.as_str())
     }
@@ -310,8 +328,44 @@ impl IRadioSimAsyncServer for RadioSim {
     ) -> binder::Result<()> {
         not_implemented!(&self, serial, supplyIccPin2ForAppResponse, 0)
     }
-    async fn supplyIccPinForApp(&self, serial: i32, _pin: &str, _aid: &str) -> binder::Result<()> {
-        not_implemented!(&self, serial, supplyIccPinForAppResponse, 0)
+    async fn supplyIccPinForApp(&self, serial: i32, pin: &str, _aid: &str) -> binder::Result<()> {
+        entry_check!(&self, serial, supplyIccPinForAppResponse, -1);
+        let (sim_proxy, modem_proxy) = {
+            let shared = shared!(&self);
+            (shared.sim_proxy.clone(), shared.modem_proxy.clone())
+        };
+        let Some(sim_proxy) = sim_proxy else {
+            return resp_err!(&self, serial, RadioError::SIM_ABSENT, supplyIccPinForAppResponse, -1);
+        };
+        match sim_proxy.send_pin(pin).await {
+            Ok(()) => {
+                if let Some(mp) = modem_proxy {
+                    async_std::task::spawn(async move {
+                        let _ = mp.enable(true).await;
+                    });
+                }
+                {
+                    let shared = shared!(&self);
+                    let _ = shared.notify_framework();
+                }
+                okay!(&self, serial, supplyIccPinForAppResponse, -1)
+            }
+            Err(_) => {
+                let retries = if let Some(mp) = modem_proxy {
+                    mp.unlock_retries().await.ok().and_then(|m| m.get(&2).copied()).unwrap_or(0)
+                        as i32
+                } else {
+                    0
+                };
+                resp_err!(
+                    &self,
+                    serial,
+                    RadioError::PASSWORD_INCORRECT,
+                    supplyIccPinForAppResponse,
+                    retries
+                )
+            }
+        }
     }
     async fn supplyIccPuk2ForApp(
         &self,
@@ -325,11 +379,47 @@ impl IRadioSimAsyncServer for RadioSim {
     async fn supplyIccPukForApp(
         &self,
         serial: i32,
-        _puk: &str,
-        _pin: &str,
+        puk: &str,
+        pin: &str,
         _aid: &str,
     ) -> binder::Result<()> {
-        resp_err!(&self, serial, RadioError::PASSWORD_INCORRECT, supplyIccPukForAppResponse, 0)
+        entry_check!(&self, serial, supplyIccPukForAppResponse, -1);
+        let (sim_proxy, modem_proxy) = {
+            let shared = shared!(&self);
+            (shared.sim_proxy.clone(), shared.modem_proxy.clone())
+        };
+        let Some(sim_proxy) = sim_proxy else {
+            return resp_err!(&self, serial, RadioError::SIM_ABSENT, supplyIccPukForAppResponse, -1);
+        };
+        match sim_proxy.send_puk(puk, pin).await {
+            Ok(()) => {
+                if let Some(mp) = modem_proxy {
+                    async_std::task::spawn(async move {
+                        let _ = mp.enable(true).await;
+                    });
+                }
+                {
+                    let shared = shared!(&self);
+                    let _ = shared.notify_framework();
+                }
+                okay!(&self, serial, supplyIccPukForAppResponse, -1)
+            }
+            Err(_) => {
+                let retries = if let Some(mp) = modem_proxy {
+                    mp.unlock_retries().await.ok().and_then(|m| m.get(&4).copied()).unwrap_or(0)
+                        as i32
+                } else {
+                    0
+                };
+                resp_err!(
+                    &self,
+                    serial,
+                    RadioError::PASSWORD_INCORRECT,
+                    supplyIccPukForAppResponse,
+                    retries
+                )
+            }
+        }
     }
     async fn supplySimDepersonalization(
         &self,
@@ -361,6 +451,13 @@ impl IRadioSimAsyncServer for RadioSim {
         shared.notify_framework()?;
 
         Ok(())
+    }
+    async fn iccCloseLogicalChannelWithSessionInfo(
+        &self,
+        serial: i32,
+        _session_info: &android_hardware_radio_sim::aidl::android::hardware::radio::sim::SessionInfo::SessionInfo,
+    ) -> binder::Result<()> {
+        not_implemented!(&self, serial, iccCloseLogicalChannelWithSessionInfoResponse)
     }
 }
 

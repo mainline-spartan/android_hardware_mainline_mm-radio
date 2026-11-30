@@ -40,6 +40,8 @@ pub struct RadioModemShared {
     sim_proxy: Option<SimProxy<'static>>,
 
     radio_capability: RadioCapability,
+    desired_power_on: bool,
+    ril_connected_sent: bool,
 }
 
 #[derive(Default)]
@@ -66,29 +68,67 @@ impl RadioModemShared {
         /* Register listeners */
         let shared = shared_in.clone();
         spawn(async move {
-            let result: Result<(), Error> = try {
+            let result: Result<(), Error> = async {
                 let mm_modem_c =
                     shared.read().await.modem_proxy.as_ref().ok_or(Error::noneopt())?.clone();
                 let mut st_prop = mm_modem_c.receive_state_changed().await;
+                let mut unlock_prop = mm_modem_c.receive_unlock_required_changed().await;
                 loop {
                     select! {
                         e = st_prop.next().fuse() => {
                             let state = e.ok_or(Error::noneopt())?.get().await?;
                             info!("Signal: {}", state);
                             shared.read().await.notify_radio_state().await?;
+                            if state == mm_modem_state::DISABLED && shared.read().await.desired_power_on {
+                                let unlock_req = mm_modem_c.unlock_required().await.unwrap_or(1);
+                                if !matches!(unlock_req, 2 | 4) {
+                                    info!("RadioModem: modem unlocked & disabled with desired_power_on=true, enabling");
+                                    let mp = mm_modem_c.clone();
+                                    spawn(async move { let _ = mp.enable(true).await; });
+                                }
+                            }
+                        },
+                        e = unlock_prop.next().fuse() => {
+                            let unlock_req = e.ok_or(Error::noneopt())?.get().await?;
+                            if !matches!(unlock_req, 2 | 4) && shared.read().await.desired_power_on {
+                                let state = mm_modem_c.state().await.unwrap_or(0);
+                                if state == mm_modem_state::DISABLED {
+                                    info!("RadioModem: unlock_required={} with desired_power_on=true, enabling", unlock_req);
+                                    let mp = mm_modem_c.clone();
+                                    spawn(async move { let _ = mp.enable(true).await; });
+                                }
+                            }
                         },
                         complete => break,
                     };
                 }
 
                 info!("Exit");
-            };
+            
+                Ok(())
+            }.await;
             result.unwrap_or_else(|e| e.log());
         });
         /* Notify the framework */
-        {
-            let shared = block_on(shared_in.read());
+        let auto_enable = {
+            let mut shared = block_on(shared_in.write());
             block_on(shared.notify_framework())?;
+            shared.desired_power_on
+        };
+        /* If Android already requested radio ON (e.g. before SIM PIN unlock caused a reprobe),
+         * automatically enable the newly bound unlocked modem. */
+        if auto_enable {
+            let mp = modem_proxy.clone();
+            let shared_c = shared_in.clone();
+            spawn(async move {
+                let unlock_req = mp.unlock_required().await.unwrap_or(1);
+                let state = mp.state().await.unwrap_or(0);
+                let still_desired = shared_c.read().await.desired_power_on;
+                if still_desired && !matches!(unlock_req, 2 | 4) && state < mm_modem_state::ENABLED {
+                    info!("RadioModem::bind: auto-enabling unlocked modem (desired_power_on=true)");
+                    let _ = mp.enable(true).await;
+                }
+            });
         }
         Ok(())
     }
@@ -111,7 +151,7 @@ impl RadioModemShared {
         }
         let ind = self.indication.as_ref().ok_or(Error::noneopt())?;
         let state = self.modem_proxy.as_ref().ok_or(Error::noneopt())?.state().await?;
-        let enabled = state == mm_modem_state::ENABLED || state == mm_modem_state::REGISTERED;
+        let enabled = state >= mm_modem_state::ENABLED;
         ind.radioStateChanged(
             RadioIndicationType::UNSOLICITED,
             if enabled { RadioState::ON } else { RadioState::OFF },
@@ -119,13 +159,18 @@ impl RadioModemShared {
         Ok(())
     }
 
-    pub(crate) async fn notify_framework(&self) -> Result<(), Error> {
+    pub(crate) async fn notify_framework(&mut self) -> Result<(), Error> {
         if !self.is_initialized() {
             return Ok(());
         }
         let ind = self.indication.as_ref().ok_or(Error::noneopt())?;
         ind.radioCapabilityIndication(RadioIndicationType::UNSOLICITED, &self.radio_capability)?;
-        ind.rilConnected(RadioIndicationType::UNSOLICITED)?;
+        // Only send rilConnected once per setResponseFunctions; re-sending it on modem reprobe
+        // makes Android's RIL issue a spurious setRadioPower(false) that races with auto-enable.
+        if !self.ril_connected_sent {
+            ind.rilConnected(RadioIndicationType::UNSOLICITED)?;
+            self.ril_connected_sent = true;
+        }
         self.notify_radio_state().await?;
         Ok(())
     }
@@ -142,14 +187,14 @@ impl IRadioModemAsyncServer for RadioModem {
     }
     async fn getDeviceIdentity(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
-        let imei: Result<String, Error> = try {
+        if shared!(&self).sim_proxy.is_none() {
+            return okay!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
+        }
+        let imei: Result<String, Error> = async {
             let shared = shared!(&self);
-            if shared.sim_proxy.is_none() {
-                return okay!(&self, serial, getDeviceIdentityResponse, "", "", "", "");
-            }
             let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
-            sim_proxy.sim_identifier().await?
-        };
+            Ok(sim_proxy.sim_identifier().await?)
+        }.await;
         let imei = imei?;
         okay!(&self, serial, getDeviceIdentityResponse, imei.as_str(), "00", "00", "00")
     }
@@ -162,11 +207,21 @@ impl IRadioModemAsyncServer for RadioModem {
                 uuid: "MODEM-UUID".to_string(),
                 state: STATE_ENABLED,
                 modem: vec![HardwareConfigModem {
-                    maxDataCalls: 0,
+                    maxDataCalls: 1,
                     maxStandby: 1,
                     maxVoiceCalls: 1,
                     rilModel: 0,
-                    rat: RadioTechnology(1 << 14), /* LTE bit */
+                    rat: RadioTechnology(
+                        RadioAccessFamily::GSM.0
+                            | RadioAccessFamily::GPRS.0
+                            | RadioAccessFamily::EDGE.0
+                            | RadioAccessFamily::UMTS.0
+                            | RadioAccessFamily::HSDPA.0
+                            | RadioAccessFamily::HSUPA.0
+                            | RadioAccessFamily::HSPA.0
+                            | RadioAccessFamily::HSPAP.0
+                            | RadioAccessFamily::LTE.0,
+                    ),
                 }],
                 ..Default::default()
             },
@@ -186,7 +241,7 @@ impl IRadioModemAsyncServer for RadioModem {
     }
     async fn getModemStackStatus(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getModemStackStatusResponse, def());
-        okay!(&self, serial, getModemStackStatusResponse, false)
+        okay!(&self, serial, getModemStackStatusResponse, true)
     }
     async fn getRadioCapability(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getRadioCapabilityResponse, &def());
@@ -243,16 +298,28 @@ impl IRadioModemAsyncServer for RadioModem {
         _for_emergency_call: bool,
         _preferred_for_emergency_call: bool,
     ) -> binder::Result<()> {
+        // Record desired power state even if modem is momentarily unbound during SIM PIN reprobe
+        {
+            let mut shared = sharedmut!(&self);
+            shared.desired_power_on = power_on;
+        }
         entry_check!(&self, serial, setRadioPowerResponse);
         info!("RadioModem: setRadioPower: {}", power_on);
 
         let shared = self.shared.clone();
         spawn(async move {
-            let result: Result<(), Error> = try {
+            let result: Result<(), Error> = async {
                 let shared = shared.read().await;
                 let mp = shared.modem_proxy.clone().ok_or(Error::noneopt())?;
+                // Don't enable a PIN/PUK-locked modem; supplyIccPinForApp enables it after unlock.
+                // MMModemLock: 2 = SIM_PIN, 4 = SIM_PUK (3 = SIM_PIN2 does not block registration).
+                if power_on && matches!(mp.unlock_required().await.unwrap_or(1), 2 | 4) {
+                    info!("setRadioPower(true) deferred: SIM is locked");
+                    return Ok(());
+                }
                 mp.enable(power_on).await?;
-            };
+                Ok(())
+            }.await;
             result.unwrap_or_else(|e| e.log());
         });
 
@@ -269,11 +336,20 @@ impl IRadioModemAsyncServer for RadioModem {
         let mut shared = sharedmut!(&self);
         shared.response = Some(radio_response.clone());
         shared.indication = Some(radio_indication.clone());
+        shared.ril_connected_sent = false;
 
         shared.radio_capability = RadioCapability {
             logicalModemUuid: "com.mm-radio.lm0".to_string(),
             phase: PHASE_CONFIGURED,
-            raf: RadioAccessFamily::LTE.0,
+            raf: RadioAccessFamily::GSM.0
+                | RadioAccessFamily::GPRS.0
+                | RadioAccessFamily::EDGE.0
+                | RadioAccessFamily::UMTS.0
+                | RadioAccessFamily::HSDPA.0
+                | RadioAccessFamily::HSUPA.0
+                | RadioAccessFamily::HSPA.0
+                | RadioAccessFamily::HSPAP.0
+                | RadioAccessFamily::LTE.0,
             status: STATUS_SUCCESS,
             session: 0,
         };
@@ -281,6 +357,21 @@ impl IRadioModemAsyncServer for RadioModem {
         shared.notify_framework().await?;
 
         Ok(())
+    }
+
+    async fn getImei(&self, serial: i32) -> binder::Result<()> {
+        use android_hardware_radio_modem::aidl::android::hardware::radio::modem::ImeiInfo::{
+            ImeiInfo, ImeiType::ImeiType,
+        };
+        entry_check!(&self, serial, getImeiResponse, None);
+        let shared = shared!(&self);
+        let imei = if let Some(mp) = &shared.modem_proxy {
+            mp.equipment_identifier().await.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let info = ImeiInfo { r#type: ImeiType::PRIMARY, imei, svn: "01".to_string() };
+        okay!(&self, serial, getImeiResponse, Some(&info))
     }
 }
 
