@@ -1,0 +1,13 @@
+[package]
+name = "android_hardware_radio_modem"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+async-trait = "0.1"
+binder = { path = "../binder" }
+android_hardware_radio = { path = "../android_hardware_radio_V3" }
+
+[features]
+default = ["std"]
+std = []

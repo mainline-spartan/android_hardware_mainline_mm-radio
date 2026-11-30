@@ -182,7 +182,7 @@ fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Resul
 
     spawn(async move {
         loop {
-            let result: Result<(), Error> = try {
+            let result: Result<(), Error> = async {
                 let connection = block_on(zbus::Connection::system())?;
 
                 let omproxy = block_on(
@@ -251,7 +251,9 @@ fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Resul
                         },
                     };
                 }
-            };
+            
+                Ok(())
+            }.await;
             if let Err(err) = result {
                 err.log();
                 info!("Failed to subscribe to modemmanager events. Retry in 10s.");

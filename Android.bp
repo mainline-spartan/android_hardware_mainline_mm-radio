@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package {
+    default_applicable_licenses: ["hardware_mainline_mm_radio_license"],
+}
+
+license {
+    name: "hardware_mainline_mm_radio_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-GPL-3.0-only",
+    ],
+    license_text: [
+        "LICENSE",
+    ],
+}
+
+cc_prebuilt_binary {
+    name: "android.hardware.mm-radio-service",
+    vendor: true,
+    relative_install_path: "hw",
+    srcs: ["prebuilt/android.hardware.mm-radio-service"],
+    init_rc: ["android.hardware.radio.rc"],
+    vintf_fragments: ["android.hardware.radio.xml"],
+    strip: {
+        none: true,
+    },
+    check_elf_files: false,
+}
+
+prebuilt_etc {
+    name: "modem_manager.rc",
+    vendor: true,
+    src: "modem_manager.rc",
+    sub_dir: "init",
+}

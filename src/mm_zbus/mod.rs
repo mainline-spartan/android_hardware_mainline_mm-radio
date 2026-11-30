@@ -11,6 +11,8 @@ pub(crate) mod consts;
 
 pub(crate) mod mm_bearer_proxy;
 pub(crate) mod mm_call_proxy;
+pub(crate) mod mm_cbm_proxy;
+pub(crate) mod mm_cell_broadcast_proxy;
 pub(crate) mod mm_contacts_proxy;
 pub(crate) mod mm_firmware_proxy;
 pub(crate) mod mm_location_proxy;

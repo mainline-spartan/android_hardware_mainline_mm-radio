@@ -1,0 +1,11 @@
+[package]
+name = "android_hardware_radio"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+binder = { path = "../binder" }
+
+[features]
+default = ["std"]
+std = []

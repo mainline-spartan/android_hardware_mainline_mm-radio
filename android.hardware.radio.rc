@@ -1,10 +1,13 @@
 service vendor.radio-hal /vendor/bin/hw/android.hardware.mm-radio-service
-    interface aidl android.hardware.radio.config.IRadioConfig
-    interface aidl android.hardware.radio.data.IRadioData
-    interface aidl android.hardware.radio.modem.IRadioModem
-    interface aidl android.hardware.radio.network.IRadioNetwork
-    interface aidl android.hardware.radio.sim.IRadioSim
+    interface aidl android.hardware.radio.config.IRadioConfig/default
+    interface aidl android.hardware.radio.data.IRadioData/slot1
+    interface aidl android.hardware.radio.messaging.IRadioMessaging/slot1
+    interface aidl android.hardware.radio.modem.IRadioModem/slot1
+    interface aidl android.hardware.radio.network.IRadioNetwork/slot1
+    interface aidl android.hardware.radio.sim.IRadioSim/slot1
+    interface aidl android.hardware.radio.voice.IRadioVoice/slot1
+    setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/data/vendor/dbus/system_bus_socket
     class main
-    user radio
+    user root
     group radio inet misc audio log readproc wakelock
     capabilities BLOCK_SUSPEND NET_ADMIN NET_RAW

@@ -60,3 +60,26 @@ pub(crate) mod mm_sms_state {
     pub(crate) const SENDING: u32 = 4;
     pub(crate) const SENT: u32 = 5;
 }
+
+// MMSmsPduType
+pub(crate) mod mm_sms_pdu_type {
+    pub(crate) const UNKNOWN: u32 = 0;
+    pub(crate) const DELIVER: u32 = 1;
+    pub(crate) const SUBMIT: u32 = 2;
+    pub(crate) const STATUS_REPORT: u32 = 3;
+}
+
+// MMSmsStorage
+pub(crate) mod mm_sms_storage {
+    pub(crate) const UNKNOWN: u32 = 0;
+    pub(crate) const SM: u32 = 1;
+    pub(crate) const ME: u32 = 2;
+    pub(crate) const MT: u32 = 3;
+}
+
+// MMCbmState
+pub(crate) mod mm_cbm_state {
+    pub(crate) const UNKNOWN: u32 = 0;
+    pub(crate) const RECEIVING: u32 = 1;
+    pub(crate) const RECEIVED: u32 = 2;
+}

@@ -6,8 +6,6 @@
  */
 
 #![warn(clippy::unwrap_used, clippy::expect_used)]
-#![feature(async_closure)]
-#![feature(try_blocks)]
 
 mod mm_zbus;
 mod radio;
@@ -46,12 +44,12 @@ fn main() {
         error!("{}", panic_info);
     }));
 
-    let result: Result<(), Error> = try {
+    let result: Result<(), Error> = (|| -> Result<(), Error> {
         // Android use different path for dbus socket, set it via env variable.
         if std::env::var("DBUS_SYSTEM_BUS_ADDRESS").is_err() {
             std::env::set_var(
                 "DBUS_SYSTEM_BUS_ADDRESS",
-                "unix:path=/mnt/var/run/dbus/system_bus_socket",
+                "unix:path=/data/vendor/dbus/system_bus_socket",
             );
         }
 
@@ -84,6 +82,6 @@ fn main() {
         binder::ProcessState::join_thread_pool();
 
         panic!("Should not reach here.");
-    };
+    })();
     result.unwrap_or_else(|e| e.log());
 }
