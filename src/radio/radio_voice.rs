@@ -87,7 +87,7 @@ impl Call {
         let shared = shared_in.clone();
         let path = path.to_string();
         spawn(async move {
-            let result: Result<(), Error> = try {
+            let result: Result<(), Error> = async {
                 let mut call_state = mm_call_c.receive_state_changed().await;
                 let mut stop = stop_monitoring_rx;
                 {
@@ -111,7 +111,9 @@ impl Call {
                         complete => break,
                     };
                 }
-            };
+            
+                Ok(())
+            }.await;
             result.unwrap_or_else(|e| e.log());
             info!("Call monitoring stopped");
         });
@@ -160,7 +162,7 @@ impl RadioVoiceShared {
         /* Register event listeners */
         let shared = shared_in.clone();
         spawn(async move {
-            let result: Result<(), Error> = try {
+            let result: Result<(), Error> = async {
                 let mm_voice_c =
                     shared.read().await.voice_proxy.as_ref().ok_or(Error::noneopt())?.clone();
                 let mut call_added = mm_voice_c.receive_call_added().await?;
@@ -177,7 +179,9 @@ impl RadioVoiceShared {
                         },
                     }
                 }
-            };
+            
+                Ok(())
+            }.await;
             result.unwrap_or_else(|e| e.log());
         });
         /* Query calls from the Modem Manager */
@@ -253,41 +257,47 @@ impl RadioVoiceShared {
 impl IRadioVoiceAsyncServer for RadioVoice {
     async fn acceptCall(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, acceptCallResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let call = shared.find_call(mm_call_state::RINGING_IN).await;
             if let Some(call) = call {
                 call.proxy.accept().await?;
             }
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, acceptCallResponse)
     }
     async fn cancelPendingUssd(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, cancelPendingUssdResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let ussd_proxy = shared.ussd_proxy.as_ref().ok_or(Error::noneopt())?;
             ussd_proxy.cancel().await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, cancelPendingUssdResponse)
     }
     async fn conference(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, conferenceResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let call = shared.find_call(mm_call_state::HELD).await;
             if let Some(call) = call {
                 call.proxy.join_multiparty().await?;
             }
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, conferenceResponse)
     }
     async fn dial(&self, serial: i32, dial_info: &Dial) -> binder::Result<()> {
         entry_check!(&self, serial, dialResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let voice_proxy = shared.voice_proxy.as_ref().ok_or(Error::noneopt())?;
             let mut call_props = HashMap::new();
@@ -301,7 +311,9 @@ impl IRadioVoiceAsyncServer for RadioVoice {
             shared.calls.get(&path.to_string()).ok_or(Error::noneopt())?.proxy.start().await?;
 
             info!("Dialing: {:?}", path);
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, dialResponse)
     }
@@ -322,9 +334,11 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     }
     async fn explicitCallTransfer(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, explicitCallTransferResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             shared!(&self).voice_proxy.as_ref().ok_or(Error::noneopt())?.transfer().await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, explicitCallTransferResponse)
     }
@@ -337,14 +351,14 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     }
     async fn getCallWaiting(&self, serial: i32, _service_class: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getCallWaitingResponse, false, 0);
-        let waiting: Result<bool, Error> = try {
-            shared!(&self)
+        let waiting: Result<bool, Error> = async {
+            Ok(shared!(&self)
                 .voice_proxy
                 .as_ref()
                 .ok_or(Error::noneopt())?
                 .call_waiting_query()
-                .await?
-        };
+                .await?)
+        }.await;
         let waiting = waiting?;
         okay!(&self, serial, getCallWaitingResponse, waiting, 0)
     }
@@ -358,7 +372,7 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         entry_check!(&self, serial, getCurrentCallsResponse, def());
         let mut calls = Vec::new();
 
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             for call in shared!(&self).calls.values() {
                 let proxy = &call.proxy;
 
@@ -380,7 +394,9 @@ impl IRadioVoiceAsyncServer for RadioVoice {
                 };
                 calls.push(vcall);
             }
-        };
+        
+                Ok(())
+            }.await;
         result?;
 
         okay!(&self, serial, getCurrentCallsResponse, &calls)
@@ -412,29 +428,35 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     }
     async fn hangup(&self, serial: i32, gsm_index: i32) -> binder::Result<()> {
         entry_check!(&self, serial, hangupConnectionResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let path = format!("/org/freedesktop/ModemManager1/Call/{}", gsm_index - 1);
             info!("hangup path: {}", path);
             let shared = shared!(&self);
             shared.calls.get(&path).ok_or(Error::noneopt())?.proxy.hangup().await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, hangupConnectionResponse)
     }
     async fn hangupForegroundResumeBackground(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, hangupForegroundResumeBackgroundResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             shared.voice_proxy.as_ref().ok_or(Error::noneopt())?.hangup_and_accept().await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, hangupForegroundResumeBackgroundResponse)
     }
     async fn hangupWaitingOrBackground(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, hangupWaitingOrBackgroundResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             shared!(&self).voice_proxy.as_ref().ok_or(Error::noneopt())?.hangup_all().await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, hangupWaitingOrBackgroundResponse)
     }
@@ -444,7 +466,7 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     async fn rejectCall(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, rejectCallResponse);
         /* "Send UDUB (user determined user busy) to ringing or waiting call answer)" */
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let call = shared.find_call(VoiceCall::STATE_INCOMING).await;
             if let Some(call) = call {
@@ -454,7 +476,9 @@ impl IRadioVoiceAsyncServer for RadioVoice {
             if let Some(call) = call {
                 call.proxy.hangup().await?;
             }
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, rejectCallResponse)
     }
@@ -475,7 +499,7 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     }
     async fn sendDtmf(&self, serial: i32, s: &str) -> binder::Result<()> {
         entry_check!(&self, serial, sendDtmfResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             shared
                 .find_call(VoiceCall::STATE_ACTIVE)
@@ -484,13 +508,15 @@ impl IRadioVoiceAsyncServer for RadioVoice {
                 .proxy
                 .send_dtmf(s)
                 .await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, sendDtmfResponse)
     }
     async fn sendUssd(&self, serial: i32, ussd: &str) -> binder::Result<()> {
         entry_check!(&self, serial, sendUssdResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let ussd_proxy = shared.ussd_proxy.as_ref().ok_or(Error::noneopt())?;
             let state = ussd_proxy.state().await?;
@@ -512,18 +538,22 @@ impl IRadioVoiceAsyncServer for RadioVoice {
 
             info!("sendUssd state: {:?} response: {}", state, response);
             ind!(&self).onUssd(RadioIndicationType::UNSOLICITED, mode_type, &response)?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, sendUssdResponse)
     }
     async fn separateConnection(&self, serial: i32, gsm_index: i32) -> binder::Result<()> {
         entry_check!(&self, serial, separateConnectionResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let path = format!("/org/freedesktop/ModemManager1/Call/{}", gsm_index - 1);
             info!("separateConnection path: {}", path);
             shared.calls.get(&path).ok_or(Error::noneopt())?.proxy.leave_multiparty().await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, separateConnectionResponse)
     }
@@ -541,11 +571,13 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         _svc_class: i32,
     ) -> binder::Result<()> {
         entry_check!(&self, serial, setCallWaitingResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let vp = shared.voice_proxy.as_ref().ok_or(Error::noneopt())?;
             vp.call_waiting_setup(enable).await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, setCallWaitingResponse)
     }
@@ -566,11 +598,13 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     }
     async fn startDtmf(&self, serial: i32, s: &str) -> binder::Result<()> {
         entry_check!(&self, serial, startDtmfResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let call = shared.find_call(VoiceCall::STATE_ACTIVE).await.ok_or(Error::noneopt())?;
             call.proxy.send_dtmf(s).await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, startDtmfResponse)
     }
@@ -580,11 +614,13 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     }
     async fn switchWaitingOrHoldingAndActive(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, switchWaitingOrHoldingAndActiveResponse);
-        let result: Result<(), Error> = try {
+        let result: Result<(), Error> = async {
             let shared = shared!(&self);
             let vp = shared.voice_proxy.as_ref().ok_or(Error::noneopt())?;
             vp.hold_and_accept().await?;
-        };
+        
+                Ok(())
+            }.await;
         result?;
         okay!(&self, serial, switchWaitingOrHoldingAndActiveResponse)
     }
