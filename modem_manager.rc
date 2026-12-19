@@ -1,11 +1,11 @@
 service vendor.dbus-daemon /vendor/bin/dbus-daemon --system --nofork
-    class main
+    class core
     user root
     group root system radio
 
 service vendor.modemmanager /vendor/bin/ModemManager --log-level=INFO
     setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/data/vendor/dbus/system_bus_socket
-    class main
+    class late_start
     user root
     group root system radio
 
@@ -15,4 +15,3 @@ on post-fs-data
     start vendor.dbus-daemon
     wait /data/vendor/dbus/system_bus_socket
     chmod 0666 /data/vendor/dbus/system_bus_socket
-    start vendor.modemmanager
