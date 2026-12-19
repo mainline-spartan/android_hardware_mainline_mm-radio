@@ -45,7 +45,10 @@ fn run_ip(args: &[&str]) {
 
 fn configure_interface(ifname: &str, mtu: i32, addresses: &[(String, i32)]) {
     let mtu_str = mtu.max(1280).to_string();
-    run_ip(&["link", "set", "dev", ifname, "mtu", &mtu_str, "up"]);
+    // rmnet mux devices reject an MTU above their max in the same command
+    // that brings the link up, and then the link stays down.
+    run_ip(&["link", "set", "dev", ifname, "up"]);
+    run_ip(&["link", "set", "dev", ifname, "mtu", &mtu_str]);
     run_ip(&["addr", "flush", "dev", ifname, "scope", "global"]);
     for (cidr, _) in addresses {
         run_ip(&["addr", "replace", cidr, "dev", ifname]);
