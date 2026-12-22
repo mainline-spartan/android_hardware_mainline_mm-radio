@@ -21,7 +21,7 @@ use android_hardware_radio::aidl::android::hardware::radio::{
 use android_hardware_radio_sim::aidl::android::hardware::radio::sim::{
     AppStatus::*, CardPowerState::*, CardStatus::*, CarrierRestrictions::*,
     CdmaSubscriptionSource::*, IRadioSim::*, IRadioSimIndication::*, IRadioSimResponse::*,
-    IccIo::*, ImsiEncryptionInfo::*, PersoSubstate::*, PhonebookRecordInfo::*, PinState::*,
+    IccIo::*, IccIoResult::IccIoResult, ImsiEncryptionInfo::*, PersoSubstate::*, PhonebookRecordInfo::*, PinState::*,
     SelectUiccSub::*, SimApdu::*, SimLockMultiSimPolicy::*,
 };
 
@@ -32,7 +32,7 @@ use log::info;
 use std::sync::Arc;
 use zbus::export::async_trait::async_trait;
 
-use super::fake_icc_profile;
+use super::{fake_icc_profile, qmi_uim};
 
 #[derive(Default)]
 pub struct RadioSimShared {
@@ -45,7 +45,6 @@ pub struct RadioSimShared {
 
     uiccapp_enabled: bool,
     card_power_state: CardPowerState,
-    channel: i32,
 }
 
 #[derive(Default)]
@@ -89,6 +88,11 @@ impl RadioSimShared {
         Ok(())
     }
 
+    fn applications_visible(&self) -> bool {
+        self.sim_proxy.is_some() && self.uiccapp_enabled
+            && self.card_power_state == CardPowerState::POWER_UP
+    }
+
     fn is_initialized(&self) -> bool {
         self.response.is_some() && self.indication.is_some() && self.modem_proxy.is_some()
     }
@@ -99,7 +103,9 @@ impl RadioSimShared {
         }
         let ind = self.indication.as_ref().ok_or(Error::noneopt())?;
         ind.simStatusChanged(RadioIndicationType::UNSOLICITED)?;
-        ind.subscriptionStatusChanged(RadioIndicationType::UNSOLICITED, true)?;
+        ind.subscriptionStatusChanged(
+            RadioIndicationType::UNSOLICITED, self.applications_visible(),
+        )?;
         Ok(())
     }
 }
@@ -108,7 +114,8 @@ impl RadioSimShared {
 impl IRadioSimAsyncServer for RadioSim {
     async fn areUiccApplicationsEnabled(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, areUiccApplicationsEnabledResponse, false);
-        okay!(&self, serial, areUiccApplicationsEnabledResponse, shared!(&self).uiccapp_enabled)
+        let enabled = shared!(&self).uiccapp_enabled;
+        okay!(&self, serial, areUiccApplicationsEnabledResponse, enabled)
     }
     async fn changeIccPin2ForApp(
         &self,
@@ -130,8 +137,27 @@ impl IRadioSimAsyncServer for RadioSim {
     }
     async fn enableUiccApplications(&self, serial: i32, enable: bool) -> binder::Result<()> {
         entry_check!(&self, serial, enableUiccApplicationsResponse);
-        sharedmut!(&self).uiccapp_enabled = enable;
-        okay!(&self, serial, enableUiccApplicationsResponse)
+        // GsmCdmaPhone caches the indication, not the solicited response. UiccProfile
+        // also needs a fresh card status to transition between NOT_READY and LOADED.
+        let (response, indication, changed, visible) = {
+            let mut shared = sharedmut!(&self);
+            if shared.sim_proxy.is_none() {
+                drop(shared);
+                return resp_err!(&self, serial, RadioError::SIM_ABSENT, enableUiccApplicationsResponse);
+            }
+            let changed = shared.uiccapp_enabled != enable;
+            shared.uiccapp_enabled = enable;
+            (shared.response.clone(), shared.indication.clone(), changed, shared.applications_visible())
+        };
+        response.ok_or(binder::StatusCode::NO_INIT)?
+            .enableUiccApplicationsResponse(&crate::utils::iradio::resp_ok(serial))?;
+        if changed {
+            let ind = indication.ok_or(binder::StatusCode::NO_INIT)?;
+            ind.uiccApplicationsEnablementChanged(RadioIndicationType::UNSOLICITED, enable)?;
+            ind.simStatusChanged(RadioIndicationType::UNSOLICITED)?;
+            ind.subscriptionStatusChanged(RadioIndicationType::UNSOLICITED, visible)?;
+        }
+        Ok(())
     }
     async fn getAllowedCarriers(&self, serial: i32) -> binder::Result<()> {
         not_implemented!(&self, serial, getAllowedCarriersResponse, &def(), def())
@@ -159,45 +185,82 @@ impl IRadioSimAsyncServer for RadioSim {
         let cs: Result<CardStatus, Error> = async {
             let shared = shared!(&self);
             let sim_proxy = shared.sim_proxy.as_ref().ok_or(Error::noneopt())?;
-            let unlock_req = if let Some(mp) = &shared.modem_proxy {
-                mp.unlock_required().await.unwrap_or(1)
-            } else {
-                1
-            };
-            // MMModemLock: 1 = NONE, 2 = SIM_PIN, 3 = SIM_PIN2, 4 = SIM_PUK
-            let (app_state, pin1_state) = match unlock_req {
-                2 => (APP_STATE_PIN, PinState::ENABLED_NOT_VERIFIED),
-                4 => (APP_STATE_PUK, PinState::ENABLED_BLOCKED),
-                _ => {
-                    let imsi = sim_proxy.imsi().await.unwrap_or_default();
-                    if imsi.is_empty() {
-                        (APP_STATE_DETECTED, PinState::ENABLED_VERIFIED)
-                    } else {
-                        (APP_STATE_READY, PinState::ENABLED_VERIFIED)
-                    }
-                }
-            };
-            Ok(CardStatus {
-                cardState: if sim_proxy.active().await? { STATE_PRESENT } else { STATE_ABSENT },
+            // Keep the physical card and ICCID available even with apps disabled.
+            let present = sim_proxy.active().await?;
+            let mut cs = CardStatus {
+                cardState: if present { STATE_PRESENT } else { STATE_ABSENT },
                 universalPinState: PinState::UNKNOWN,
-                applications: if shared.card_power_state == CardPowerState::POWER_UP {
-                    vec![AppStatus {
-                        appType: APP_TYPE_USIM,
-                        appState: app_state,
-                        pin1: pin1_state,
-                        pin2: PinState::UNKNOWN,
-                        ..Default::default()
-                    }]
-                } else {
-                    vec![]
-                },
-                gsmUmtsSubscriptionAppIndex: 0,
+                gsmUmtsSubscriptionAppIndex: -1,
                 cdmaSubscriptionAppIndex: -1,
                 imsSubscriptionAppIndex: -1,
                 iccid: sim_proxy.sim_identifier().await?.to_string(),
                 eid: sim_proxy.eid().await?,
                 ..Default::default()
-            })
+            };
+            if present && shared.applications_visible() {
+                let unlock_req = if let Some(mp) = &shared.modem_proxy {
+                    mp.unlock_required().await.unwrap_or(1)
+                } else {
+                    1
+                };
+                // MMModemLock: 1 = NONE, 2 = SIM_PIN, 3 = SIM_PIN2, 4 = SIM_PUK
+                let (app_state, pin1_state) = match unlock_req {
+                    2 => (APP_STATE_PIN, PinState::ENABLED_NOT_VERIFIED),
+                    4 => (APP_STATE_PUK, PinState::ENABLED_BLOCKED),
+                    _ => {
+                        let imsi = sim_proxy.imsi().await.unwrap_or_default();
+                        if imsi.is_empty() {
+                            (APP_STATE_DETECTED, PinState::ENABLED_VERIFIED)
+                        } else {
+                            (APP_STATE_READY, PinState::ENABLED_VERIFIED)
+                        }
+                    }
+                };
+                match qmi_uim::get_card_apps().await {
+                    Ok(qapps) if !qapps.is_empty() => {
+                        for (idx, qa) in qapps.into_iter().enumerate() {
+                            if (qa.app_type == APP_TYPE_USIM || qa.app_type == APP_TYPE_SIM)
+                                && cs.gsmUmtsSubscriptionAppIndex < 0
+                            {
+                                cs.gsmUmtsSubscriptionAppIndex = idx as i32;
+                            }
+                            if qa.app_type == APP_TYPE_ISIM && cs.imsSubscriptionAppIndex < 0 {
+                                cs.imsSubscriptionAppIndex = idx as i32;
+                            }
+                            cs.applications.push(AppStatus {
+                                appType: qa.app_type,
+                                appState: qa.app_state,
+                                aidPtr: qa.aid,
+                                pin1: qa.pin1,
+                                pin2: qa.pin2,
+                                ..Default::default()
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("qmi_uim::get_card_apps fallback to MM USIM: {e}");
+                        cs.applications.push(AppStatus {
+                            appType: APP_TYPE_USIM,
+                            appState: app_state,
+                            pin1: pin1_state,
+                            pin2: PinState::UNKNOWN,
+                            ..Default::default()
+                        });
+                        cs.gsmUmtsSubscriptionAppIndex = 0;
+                    }
+                    _ => {
+                        cs.applications.push(AppStatus {
+                            appType: APP_TYPE_USIM,
+                            appState: app_state,
+                            pin1: pin1_state,
+                            pin2: PinState::UNKNOWN,
+                            ..Default::default()
+                        });
+                        cs.gsmUmtsSubscriptionAppIndex = 0;
+                    }
+                }
+            }
+            Ok(cs)
         }.await;
         let cs = cs?;
         okay!(&self, serial, getIccCardStatusResponse, &cs)
@@ -223,33 +286,96 @@ impl IRadioSimAsyncServer for RadioSim {
             return invalid_arg!(&self, serial, iccCloseLogicalChannelResponse);
         }
         entry_check!(&self, serial, iccCloseLogicalChannelResponse);
+        if let Err(e) = qmi_uim::close_logical_channel(channel_id).await {
+            log::warn!("qmi_uim::close_logical_channel({channel_id}) failed: {e}");
+        }
         okay!(&self, serial, iccCloseLogicalChannelResponse)
     }
 
     async fn iccIoForApp(&self, serial: i32, icc_io: &IccIo) -> binder::Result<()> {
         entry_check!(&self, serial, iccIoForAppResponse, &def());
-        let icc_resp = fake_icc_profile::get_default_sim_io(icc_io);
-        info!("ICC Response: {:?}", icc_resp);
+        // SIMRecords reads EF_ICCID independently of getIccCardStatus.
+        // Keep subscriber data out of logs and release the lock before D-Bus I/O.
+        let mut identifier = None;
+        if fake_icc_profile::is_iccid_read(icc_io) {
+            let sim = shared!(&self).sim_proxy.clone();
+            if let Some(proxy) = sim {
+                identifier = proxy.sim_identifier().await.ok();
+            }
+        }
+        let icc_resp = fake_icc_profile::get_default_sim_io(icc_io, identifier.as_deref());
+        if icc_resp.sw1 == 0x6A && icc_resp.sw2 == 0x82 && !icc_io.aid.is_empty() {
+            match qmi_uim::icc_io(icc_io).await {
+                Ok(qresp) => return okay!(&self, serial, iccIoForAppResponse, &qresp),
+                Err(e) => log::warn!("qmi_uim::icc_io({:#x}, {:#x}) failed: {e}", icc_io.command, icc_io.fileId),
+            }
+        }
         okay!(&self, serial, iccIoForAppResponse, &icc_resp)
     }
-    async fn iccOpenLogicalChannel(&self, serial: i32, _aid: &str, _p2: i32) -> binder::Result<()> {
+    async fn iccOpenLogicalChannel(&self, serial: i32, aid: &str, p2: i32) -> binder::Result<()> {
         entry_check!(&self, serial, iccOpenLogicalChannelResponse, 0, &[]);
-        sharedmut!(&self).channel += 1;
-        okay!(&self, serial, iccOpenLogicalChannelResponse, shared!(&self).channel, &[])
+        match qmi_uim::open_logical_channel(aid, p2).await {
+            Ok((ch, select_resp)) => {
+                okay!(&self, serial, iccOpenLogicalChannelResponse, ch, &select_resp)
+            }
+            Err(e) => {
+                log::warn!("qmi_uim::open_logical_channel({aid}) failed: {e}");
+                resp_err!(&self, serial, RadioError::MISSING_RESOURCE, iccOpenLogicalChannelResponse, 0, &[])
+            }
+        }
     }
     async fn iccTransmitApduBasicChannel(
         &self,
         serial: i32,
-        _message: &SimApdu,
+        message: &SimApdu,
     ) -> binder::Result<()> {
-        not_implemented!(&self, serial, iccTransmitApduBasicChannelResponse, &def())
+        entry_check!(&self, serial, iccTransmitApduBasicChannelResponse, &def());
+        let apdu = match build_apdu(message) {
+            Ok(a) => a,
+            Err(_) => return invalid_arg!(&self, serial, iccTransmitApduBasicChannelResponse, &def()),
+        };
+        match qmi_uim::send_apdu(0, apdu).await {
+            Ok((sw1, sw2, data)) => {
+                let res = IccIoResult {
+                    sw1: sw1 as i32,
+                    sw2: sw2 as i32,
+                    simResponse: qmi_uim::hex_encode(&data),
+                };
+                okay!(&self, serial, iccTransmitApduBasicChannelResponse, &res)
+            }
+            Err(e) => {
+                log::warn!("qmi_uim::send_apdu basic failed: {e}");
+                resp_err!(&self, serial, RadioError::GENERIC_FAILURE, iccTransmitApduBasicChannelResponse, &def())
+            }
+        }
     }
     async fn iccTransmitApduLogicalChannel(
         &self,
         serial: i32,
-        _message: &SimApdu,
+        message: &SimApdu,
     ) -> binder::Result<()> {
-        not_implemented!(&self, serial, iccTransmitApduLogicalChannelResponse, &def())
+        entry_check!(&self, serial, iccTransmitApduLogicalChannelResponse, &def());
+        if message.sessionId <= 0 {
+            return invalid_arg!(&self, serial, iccTransmitApduLogicalChannelResponse, &def());
+        }
+        let apdu = match build_apdu(message) {
+            Ok(a) => a,
+            Err(_) => return invalid_arg!(&self, serial, iccTransmitApduLogicalChannelResponse, &def()),
+        };
+        match qmi_uim::send_apdu(message.sessionId as u8, apdu).await {
+            Ok((sw1, sw2, data)) => {
+                let res = IccIoResult {
+                    sw1: sw1 as i32,
+                    sw2: sw2 as i32,
+                    simResponse: qmi_uim::hex_encode(&data),
+                };
+                okay!(&self, serial, iccTransmitApduLogicalChannelResponse, &res)
+            }
+            Err(e) => {
+                log::warn!("qmi_uim::send_apdu logical({}) failed: {e}", message.sessionId);
+                resp_err!(&self, serial, RadioError::GENERIC_FAILURE, iccTransmitApduLogicalChannelResponse, &def())
+            }
+        }
     }
     async fn reportStkServiceIsRunning(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, reportStkServiceIsRunningResponse);
@@ -258,11 +384,25 @@ impl IRadioSimAsyncServer for RadioSim {
     async fn requestIccSimAuthentication(
         &self,
         serial: i32,
-        _auth_context: i32,
-        _auth_data: &str,
-        _aid: &str,
+        auth_context: i32,
+        auth_data: &str,
+        aid: &str,
     ) -> binder::Result<()> {
-        not_implemented!(&self, serial, requestIccSimAuthenticationResponse, &def())
+        entry_check!(&self, serial, requestIccSimAuthenticationResponse, &def());
+        match qmi_uim::sim_authenticate(auth_context, auth_data, aid).await {
+            Ok((sw1, sw2, sim_response)) => {
+                let res = IccIoResult {
+                    sw1: sw1 as i32,
+                    sw2: sw2 as i32,
+                    simResponse: sim_response,
+                };
+                okay!(&self, serial, requestIccSimAuthenticationResponse, &res)
+            }
+            Err(e) => {
+                log::warn!("qmi_uim::sim_authenticate failed: {e}");
+                resp_err!(&self, serial, RadioError::GENERIC_FAILURE, requestIccSimAuthenticationResponse, &def())
+            }
+        }
     }
     async fn responseAcknowledgement(&self) -> binder::Result<()> {
         Ok(())
@@ -445,10 +585,13 @@ impl IRadioSimAsyncServer for RadioSim {
         info!("RadioSim::setResponseFunctions");
 
         let mut shared = sharedmut!(&self);
+        // Replacing Binder callbacks must not turn a disabled subscription back on.
+        if shared.response.is_none() {
+            shared.uiccapp_enabled = true;
+            shared.card_power_state = CardPowerState::POWER_UP;
+        }
         shared.response = Some(radio_response.clone());
         shared.indication = Some(radio_indication.clone());
-        shared.uiccapp_enabled = true;
-        shared.card_power_state = CardPowerState::POWER_UP;
         shared.notify_framework()?;
 
         Ok(())
@@ -463,3 +606,20 @@ impl IRadioSimAsyncServer for RadioSim {
 }
 
 declare_async_iradio!(RadioSim, IRadioSim, BnRadioSim);
+
+fn build_apdu(msg: &SimApdu) -> Result<Vec<u8>, String> {
+    let mut apdu = vec![
+        msg.cla as u8,
+        msg.instruction as u8,
+        msg.p1 as u8,
+        msg.p2 as u8,
+    ];
+    if !msg.data.is_empty() {
+        let data = qmi_uim::hex_decode(&msg.data)?;
+        apdu.push(msg.p3 as u8);
+        apdu.extend_from_slice(&data);
+    } else if msg.p3 >= 0 {
+        apdu.push(msg.p3 as u8);
+    }
+    Ok(apdu)
+}
