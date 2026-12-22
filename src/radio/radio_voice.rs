@@ -270,6 +270,30 @@ impl RadioVoiceShared {
         Ok(())
     }
 
+    async fn start_call(
+        shared_in: &Arc<RwLock<RadioVoiceShared>>,
+        number: &str,
+    ) -> Result<(), Error> {
+        let shared = shared_in.read().await;
+        let voice_proxy = shared.voice_proxy.as_ref().ok_or(Error::noneopt())?;
+        let mut call_props = HashMap::new();
+        call_props.insert("number", number.into());
+        let generation = shared.generation;
+        let path = voice_proxy.create_call(call_props).await?;
+        drop(shared);
+
+        RadioVoiceShared::add_call(shared_in, path.to_string(), generation).await?;
+
+        let shared = shared_in.read().await;
+        if shared.generation != generation {
+            return Err(Error::new("Modem binding changed"));
+        }
+        shared.calls.get(&path.to_string()).ok_or(Error::noneopt())?.proxy.start().await?;
+
+        info!("Dialing: {:?}", path);
+        Ok(())
+    }
+
     fn by_slot(&self, slot: i32) -> Result<&Call, Error> {
         self.calls.values().find(|c| c.slot == slot).ok_or(Error::new("Unknown call slot"))
     }
@@ -353,7 +377,10 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, cancelPendingUssdResponse);
+        }
         okay!(&self, serial, cancelPendingUssdResponse)
     }
     async fn conference(&self, serial: i32) -> binder::Result<()> {
@@ -367,31 +394,16 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, conferenceResponse);
+        }
         okay!(&self, serial, conferenceResponse)
     }
     async fn dial(&self, serial: i32, dial_info: &Dial) -> binder::Result<()> {
         entry_check!(&self, serial, dialResponse);
-        let result: Result<(), Error> = async {
-            let shared = shared!(&self);
-            let voice_proxy = shared.voice_proxy.as_ref().ok_or(Error::noneopt())?;
-            let mut call_props = HashMap::new();
-            call_props.insert("number", dial_info.address.clone().into());
-            let generation = shared.generation;
-            let path = voice_proxy.create_call(call_props).await?;
-            drop(shared);
-
-            RadioVoiceShared::add_call(&self.shared, path.to_string(), generation).await?;
-
-            let shared = shared!(&self);
-            if shared.generation != generation { return Err(Error::new("Modem binding changed")); }
-            shared.calls.get(&path.to_string()).ok_or(Error::noneopt())?.proxy.start().await?;
-
-            info!("Dialing: {:?}", path);
-        
-                Ok(())
-            }.await;
-        if result.is_err() {
+        if let Err(e) = RadioVoiceShared::start_call(&self.shared, &dial_info.address).await {
+            e.log();
             return resp_err!(&self, serial, RadioError::MODEM_ERR, dialResponse);
         }
         okay!(&self, serial, dialResponse)
@@ -399,14 +411,21 @@ impl IRadioVoiceAsyncServer for RadioVoice {
     async fn emergencyDial(
         &self,
         serial: i32,
-        _dial_info: &Dial,
+        dial_info: &Dial,
         _categories: i32,
         _urns: &[String],
         _routing: EmergencyCallRouting,
         _has_known_user_intent_emergency: bool,
         _is_testing: bool,
     ) -> binder::Result<()> {
-        not_implemented!(&self, serial, emergencyDialResponse)
+        entry_check!(&self, serial, emergencyDialResponse);
+        // ModemManager has no separate emergency call: the modem recognises
+        // the number itself, so the service categories and URNs are not used.
+        if let Err(e) = RadioVoiceShared::start_call(&self.shared, &dial_info.address).await {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, emergencyDialResponse);
+        }
+        okay!(&self, serial, emergencyDialResponse)
     }
     async fn exitEmergencyCallbackMode(&self, serial: i32) -> binder::Result<()> {
         not_implemented!(&self, serial, exitEmergencyCallbackModeResponse)
@@ -418,7 +437,10 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, explicitCallTransferResponse);
+        }
         okay!(&self, serial, explicitCallTransferResponse)
     }
     async fn getCallForwardStatus(
@@ -438,7 +460,13 @@ impl IRadioVoiceAsyncServer for RadioVoice {
                 .call_waiting_query()
                 .await?)
         }.await;
-        let waiting = waiting?;
+        let waiting = match waiting {
+            Ok(waiting) => waiting,
+            Err(e) => {
+                e.log();
+                return resp_err!(&self, serial, RadioError::MODEM_ERR, getCallWaitingResponse, false, 0);
+            }
+        };
         okay!(&self, serial, getCallWaitingResponse, waiting, 0)
     }
     async fn getClip(&self, serial: i32) -> binder::Result<()> {
@@ -615,7 +643,10 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, sendUssdResponse);
+        }
         okay!(&self, serial, sendUssdResponse)
     }
     async fn separateConnection(&self, serial: i32, gsm_index: i32) -> binder::Result<()> {
@@ -651,7 +682,10 @@ impl IRadioVoiceAsyncServer for RadioVoice {
         
                 Ok(())
             }.await;
-        result?;
+        if let Err(e) = result {
+            e.log();
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, setCallWaitingResponse);
+        }
         okay!(&self, serial, setCallWaitingResponse)
     }
     async fn setClir(&self, serial: i32, _status: i32) -> binder::Result<()> {
