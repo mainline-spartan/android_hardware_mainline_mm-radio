@@ -19,46 +19,88 @@ pub(crate) struct Timestamp {
 
 impl Timestamp {
     pub(crate) fn from_mm_format(timestamp: &str) -> Result<Timestamp, Error> {
-        let year = timestamp[0..4].parse::<u16>()?;
-        let month = timestamp[5..7].parse::<u8>()?;
-        let day = timestamp[8..10].parse::<u8>()?;
-        let hour = timestamp[11..13].parse::<u8>()?;
-        let minute = timestamp[14..16].parse::<u8>()?;
-        let second = timestamp[17..19].parse::<u8>()?;
-        let tz = timestamp[20..22].parse::<i8>()?;
+        // ModemManager returns ISO 8601. TS 23.040 encodes a signed
+        // count of quarter hours, including non-integral offsets like IST.
+        let bad = || Error::new("Invalid SMS timestamp");
+        let b = timestamp.as_bytes();
+        if !timestamp.is_ascii() || b.len() < 20 || b[4] != b'-' || b[7] != b'-'
+            || !matches!(b[10], b'T' | b' ') || b[13] != b':' || b[16] != b':'
+        {
+            return Err(bad());
+        }
+        fn number(s: &str) -> Result<u8, Error> {
+            if !s.as_bytes().iter().all(u8::is_ascii_digit) {
+                return Err(Error::new("Invalid timestamp number"));
+            }
+            Ok(s.parse::<u8>()?)
+        }
+        let year = u16::from(number(&timestamp[..2])?) * 100
+            + u16::from(number(&timestamp[2..4])?);
+        let month = number(&timestamp[5..7])?;
+        let day = number(&timestamp[8..10])?;
+        let hour = number(&timestamp[11..13])?;
+        let minute = number(&timestamp[14..16])?;
+        let second = number(&timestamp[17..19])?;
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match month {
+            2 => if leap { 29 } else { 28 },
+            4 | 6 | 9 | 11 => 30,
+            1..=12 => 31,
+            _ => return Err(bad()),
+        };
+        if day == 0 || day > days || hour > 23 || minute > 59 || second > 59 {
+            return Err(bad());
+        }
+        let mut zone = &timestamp[19..];
+        if let Some(fraction) = zone.strip_prefix('.') {
+            zone = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+            if zone.len() == fraction.len() { return Err(bad()); }
+        }
+        let tz = if zone == "Z" {
+            0
+        } else {
+            let sign = match zone.as_bytes().first() {
+                Some(b'+') => 1,
+                Some(b'-') => -1,
+                _ => return Err(bad()),
+            };
+            let mins = match zone.len() {
+                3 => 0,
+                5 => number(&zone[3..])?,
+                6 if zone.as_bytes()[3] == b':' => number(&zone[4..])?,
+                _ => return Err(bad()),
+            };
+            let hrs = number(&zone[1..3])?;
+            if hrs > 14 || mins >= 60 || mins % 15 != 0 || (hrs == 14 && mins > 0) {
+                return Err(bad());
+            }
+            sign * (hrs * 4 + mins / 15) as i8
+        };
         Ok(Timestamp { year, month, day, hour, minute, second, tz })
     }
 
     pub(crate) fn to_pdu(&self) -> String {
-        let year = format!("{:02}", self.year % 100);
-        let month = format!("{:02}", self.month);
-        let day = format!("{:02}", self.day);
-        let hour = format!("{:02}", self.hour);
-        let minute = format!("{:02}", self.minute);
-        let second = format!("{:02}", self.second);
-        let tz = format!("{:02}", self.tz);
-        format!(
-            "{}{}{}{}{}{}{}",
-            year.chars().rev().collect::<String>(),
-            month.chars().rev().collect::<String>(),
-            day.chars().rev().collect::<String>(),
-            hour.chars().rev().collect::<String>(),
-            minute.chars().rev().collect::<String>(),
-            second.chars().rev().collect::<String>(),
-            tz.chars().rev().collect::<String>()
-        )
+        let mut pdu = String::with_capacity(14);
+        for field in [ (self.year % 100) as u8, self.month, self.day,
+                       self.hour, self.minute, self.second, self.tz.unsigned_abs() ] {
+            pdu.push_str(&format!("{}{}", field % 10, field / 10));
+        }
+        if self.tz < 0 {
+            pdu.pop();
+            pdu.push_str(&format!("{:X}", (self.tz.unsigned_abs() / 10) | 8));
+        }
+        pdu
     }
 }
 
 #[test]
-fn test_decode_timestamp() {
-    let timestamp = Timestamp::from_mm_format("2023-01-17T00:33:51+02").unwrap();
-    assert_eq!(timestamp.year, 2023);
-    assert_eq!(timestamp.month, 1);
-    assert_eq!(timestamp.day, 17);
-    assert_eq!(timestamp.hour, 0);
-    assert_eq!(timestamp.minute, 33);
-    assert_eq!(timestamp.second, 51);
-    assert_eq!(timestamp.tz, 2);
-    // assert_eq!(timestamp.to_tp_scts(), "32107100331520");
+fn test_timestamps() {
+    for (suffix, encoded) in [("Z", "00"), ("+02", "80"), ("+05:30", "22"),
+            ("-05:30", "2A"), ("-0330", "49"), (".123+05:45", "32")] {
+        let stamp = Timestamp::from_mm_format(&format!("2023-01-17T00:33:51{suffix}")).unwrap();
+        assert_eq!(stamp.to_pdu(), format!("321071003315{encoded}"));
+    }
+    for invalid in ["", "é", "2026-02-29T00:00:00Z", "2026-02-27T00:00:00+05:31"] {
+        assert!(Timestamp::from_mm_format(invalid).is_err());
+    }
 }

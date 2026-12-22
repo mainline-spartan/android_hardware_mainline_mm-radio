@@ -36,7 +36,7 @@ pub(crate) fn gsm7_pdu_to_string_with_offset(
 }
 
 fn hex_to_bytes(pdu: &str) -> Result<Vec<u8>, Gsm7Error> {
-    if pdu.len() % 2 != 0 {
+    if !pdu.is_ascii() || pdu.len() % 2 != 0 {
         return Err(Gsm7Error::InvalidData);
     }
     let mut bytes = Vec::with_capacity(pdu.len() / 2);
@@ -131,9 +131,16 @@ fn gsm7_to_string(
     Ok(result)
 }
 
+pub(crate) fn septet_count(utf8: &str) -> usize {
+    utf8.chars().map(|c| match c {
+        '\x0C' | '^' | '{' | '}' | '\\' | '[' | '~' | ']' | '|' | '€' => 2,
+        _ => 1,
+    }).sum()
+}
+
 fn gsm7_from_string(utf8: &str) -> Result<Vec<u8>, Gsm7Error> {
     let mut bit_start = 0;
-    let mut result = vec![0; div_round_up(utf8.len() * 7, 8)];
+    let mut result = vec![0; div_round_up(septet_count(utf8) * 7, 8)];
     for c in utf8.chars() {
         if let Some(septet) = GSM7_CHARSET.iter().position(|&x| x == c) {
             septet_write_with_inc(&mut bit_start, &mut result, septet as u8);

@@ -10,7 +10,7 @@
 use super::{align, div_round_up};
 use crate::utils::{
     error::Error,
-    pdu_helpers::gsm7::{gsm7_pdu_from_string, gsm7_pdu_to_string},
+    pdu_helpers::gsm7::{gsm7_pdu_from_string, gsm7_pdu_to_string, gsm7_pdu_to_string_with_offset, septet_count},
 };
 
 pub(crate) fn address_to_pdu(utf8: &str, is_smsc: bool) -> Result<String, Error> {
@@ -24,7 +24,7 @@ pub(crate) fn address_to_pdu(utf8: &str, is_smsc: bool) -> Result<String, Error>
         if is_smsc {
             result.push_str(&format!("{:02X}", div_round_up(pdu.chars().count(), 2) + 1));
         } else {
-            result.push_str(&format!("{:02X}", pdu.chars().count()));
+            result.push_str(&format!("{:02X}", div_round_up(septet_count(utf8) * 7, 4)));
         }
         result.push_str("D0");
         result.push_str(&pdu);
@@ -45,7 +45,7 @@ pub(crate) fn address_to_pdu(utf8: &str, is_smsc: bool) -> Result<String, Error>
 
 pub(crate) fn address_from_pdu(pdu: &str, is_smsc: bool) -> Result<(String, usize), Error> {
     let len = pdu.len();
-    if len < 2 {
+    if len < 2 || !pdu.is_ascii() {
         return Err(Error::new("PDU is too short"));
     }
     let pdu_len = usize::from_str_radix(&pdu[0..2], 16)?;
@@ -56,6 +56,7 @@ pub(crate) fn address_from_pdu(pdu: &str, is_smsc: bool) -> Result<(String, usiz
             return Err(Error::new("PDU len can't be 0"));
         }
     }
+    if len < 4 { return Err(Error::new("Missing address type")); }
     let pdu_type = u8::from_str_radix(&pdu[2..4], 16)?;
     let toa = (pdu_type & 0x70) >> 4;
     let _npi = pdu_type & 0x0F;
@@ -68,12 +69,16 @@ pub(crate) fn address_from_pdu(pdu: &str, is_smsc: bool) -> Result<(String, usiz
         align(pdu_len, 2) + 4 /* 4 = Length + type octets */
     };
 
-    let pdu_number = &pdu[4..pdu_len_chars];
+    let pdu_number = pdu.get(4..pdu_len_chars).ok_or(Error::new("Truncated address"))?;
 
     let utf8 = if toa == toa_alphabetic {
-        gsm7_pdu_to_string(pdu_number)?
+        if is_smsc { gsm7_pdu_to_string(pdu_number)? }
+        else { gsm7_pdu_to_string_with_offset(pdu_number, 0, pdu_len * 4 / 7)? }
     } else {
         let utf8 = address_numeric_from_pdu(pdu_number)?;
+        if utf8.contains('F') || (!is_smsc && utf8.len() != pdu_len) {
+            return Err(Error::new("Invalid address padding"));
+        }
         if toa == toa_international {
             format!("+{utf8}")
         } else {
@@ -135,7 +140,7 @@ mod tests {
     const PHONE_TO_PDU: &[(&str, &str)] = &[
         ("+46708251358", "0B916407281553F8"),
         ("+467082513587", "0C91640728155378"),
-        ("Hastalavista", "16D0C8F09C1E6687EDE9393D0C"),
+        ("Hastalavista", "15D0C8F09C1E6687EDE9393D0C"),
     ];
 
     // SMSC address has different length encoding

@@ -10,7 +10,6 @@ use crate::{
         consts::{
             mm_cbm_state, mm_modem_state, mm_sms_pdu_type,
             mm_sms_state::{RECEIVED, RECEIVING},
-            mm_sms_storage,
         },
         mm_cbm_proxy::CbmProxy,
         mm_cell_broadcast_proxy::CellBroadcastProxy,
@@ -41,7 +40,7 @@ use android_hardware_radio_messaging::aidl::android::hardware::radio::messaging:
 
 use crate::utils::binder_async::{block_on, spawn};
 use tokio::{
-    sync::{mpsc::Sender, Mutex, RwLock},
+    sync::{oneshot, Mutex, RwLock},
     time::timeout,
 };
 use binder::{BinderFeatures, Strong};
@@ -54,13 +53,63 @@ use std::{
 };
 use zbus::{
     export::async_trait::async_trait,
-    zvariant::{ObjectPath, OwnedObjectPath, Value},
+    zvariant::{OwnedObjectPath, Value},
 };
 
+#[derive(Clone, Copy)]
+struct SmsTicket {
+    serial: i32,
+    expect_more: bool,
+}
+
+type MultipartKey = (String, u16, u8);
+
 struct MultipartBuffer {
-    parts: BTreeMap<u8, String>,
+    // The framework queues all segments in SMSDispatcher.sendRawPdu.
+    // Keep their request serials until ModemManager has actually sent the SMS.
+    parts: BTreeMap<u8, (String, SmsTicket)>,
     delivery_report_request: bool,
     created: Instant,
+    smsc: String,
+}
+
+impl MultipartBuffer {
+    fn insert(&mut self, seq: u8, total: u8, text: String, req: SmsTicket,
+              report: bool, smsc: &str) -> Result<bool, ()> {
+        if seq == 0 || seq > total || self.parts.contains_key(&seq) || self.smsc != smsc {
+            return Err(());
+        }
+        self.delivery_report_request |= report;
+        self.parts.insert(seq, (text, req));
+        Ok(self.parts.len() == total as usize)
+    }
+
+    fn finish(self) -> (String, Vec<SmsTicket>) {
+        let mut body = String::new();
+        let mut requests = Vec::new();
+        for (text, ticket) in self.parts.into_values() {
+            body.push_str(&text);
+            requests.push(ticket);
+        }
+        (body, requests)
+    }
+}
+
+fn answer_sms(resp: &Strong<dyn IRadioMessagingResponse>, tickets: &[SmsTicket],
+              error: RadioError, reference: i32) {
+    let result = SendSmsResult {
+        messageRef: reference, ackPDU: String::new(),
+        errorCode: if error == RadioError::NONE { 0 } else { -1 },
+    };
+    for req in tickets {
+        let status = respond(req.serial, error);
+        let ack = if req.expect_more {
+            resp.sendSmsExpectMoreResponse(&status, &result)
+        } else {
+            resp.sendSmsResponse(&status, &result)
+        };
+        if ack.is_err() { warn!("SMS response callback disconnected"); }
+    }
 }
 
 #[derive(Default)]
@@ -76,9 +125,11 @@ pub struct RadioMessagingShared {
     incoming_sms_list: Vec<OwnedObjectPath>,
     incoming_cbm_list: Vec<OwnedObjectPath>,
     incoming_sms_process_lock: Arc<Mutex<()>>,
-    incoming_sms_confirmation: Option<Sender<bool>>,
+    incoming_sms_confirmation: Option<oneshot::Sender<bool>>,
+    sms_binding: u64,
+    sms_callbacks: u64,
 
-    outgoing_multipart: HashMap<(String, u16, u8), MultipartBuffer>,
+    outgoing_multipart: HashMap<MultipartKey, MultipartBuffer>,
     smsc_address: String,
     memory_available: bool,
     cb_config: Vec<GsmBroadcastSmsConfigInfo>,
@@ -91,7 +142,7 @@ pub struct RadioMessaging {
 }
 
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, Error> {
-    if hex.len() % 2 != 0 {
+    if !hex.is_ascii() || hex.len() % 2 != 0 {
         return Err(Error::new("Odd-length hex string"));
     }
     let mut bytes = Vec::with_capacity(hex.len() / 2);
@@ -103,7 +154,7 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, Error> {
 
 fn clean_smsc_number(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "00" {
         return String::new();
     }
     // Strip AT-style "\"+375...\",145" wrapper if Android passes it
@@ -115,8 +166,8 @@ fn clean_smsc_number(raw: &str) -> String {
         && unquoted.len() % 2 == 0
         && unquoted.chars().all(|c| c.is_ascii_hexdigit())
     {
-        if let Ok((addr, _)) = address_from_pdu(unquoted, true) {
-            if !addr.is_empty() {
+        if let Ok((addr, used)) = address_from_pdu(unquoted, true) {
+            if used == unquoted.len() && !addr.is_empty() {
                 return addr;
             }
         }
@@ -138,9 +189,12 @@ impl RadioMessagingShared {
         shared_in: &Arc<RwLock<RadioMessagingShared>>,
         modem_proxy: &ModemProxy<'static>,
     ) -> Result<(), Error> {
+        let binding;
         /* Setup shared structure */
         {
             let mut shared = block_on(shared_in.write());
+            shared.reset_delivery();
+            binding = shared.sms_binding;
             shared.modem_proxy = Some(modem_proxy.clone());
             let conn = modem_proxy.inner().connection();
             let path = modem_proxy.inner().path().to_string();
@@ -191,6 +245,7 @@ impl RadioMessagingShared {
                     shared.messaging_proxy.as_ref().ok_or(Error::noneopt())?.clone()
                 };
                 let mut added_signal = mproxy.receive_added().await?;
+                let _ = Self::query_pending_sms(&shared_in_c).await;
                 loop {
                     select! {
                         added = added_signal.next().fuse() => {
@@ -198,7 +253,7 @@ impl RadioMessagingShared {
                             let received = added.args()?.received;
                             if received {
                                 let path = added.args()?.path;
-                                spawn(Self::handle_message_received(shared_in_c.clone(), path.into()));
+                                spawn(Self::handle_message_received(shared_in_c.clone(), path.into(), binding));
                             }
                         }
                         complete => break,
@@ -242,6 +297,7 @@ impl RadioMessagingShared {
 
     pub(crate) fn unbind(shared_in: &Arc<RwLock<RadioMessagingShared>>) -> Result<(), Error> {
         let mut shared = block_on(shared_in.write());
+        shared.reset_delivery();
         shared.modem_bound = false;
         shared.modem_proxy = None;
         shared.messaging_proxy = None;
@@ -250,18 +306,16 @@ impl RadioMessagingShared {
     }
 
     async fn query_pending_sms(shared_in: &Arc<RwLock<RadioMessagingShared>>) -> Result<(), Error> {
-        let shared = shared_in.read().await;
-        let messages = shared.messaging_proxy.as_ref().ok_or(Error::noneopt())?.messages().await?;
-
-        let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
-        for path in messages {
-            let sms_proxy = SmsProxy::builder(conn).path(path.clone()).build().await?;
-            let state = sms_proxy.state().await?;
-            if state == RECEIVED || state == RECEIVING {
-                spawn(Self::handle_message_received(shared_in.clone(), path));
+        let (messaging, binding) = {
+            let shared = shared_in.read().await;
+            if !shared.modem_bound || shared.indication.is_none() || !shared.memory_available {
+                return Ok(());
             }
+            (shared.messaging_proxy.clone().ok_or(Error::noneopt())?, shared.sms_binding)
+        };
+        for path in messaging.list().await? {
+            spawn(Self::handle_message_received(shared_in.clone(), path, binding));
         }
-
         Ok(())
     }
 
@@ -289,125 +343,137 @@ impl RadioMessagingShared {
         Ok(())
     }
 
-    async fn delete_sms(
-        shared_in: Arc<RwLock<RadioMessagingShared>>,
-        path: OwnedObjectPath,
-    ) -> Result<(), Error> {
-        info!("Deleting SMS message: {path}");
+    fn reset_delivery(&mut self) {
+        self.sms_binding = self.sms_binding.wrapping_add(1);
+        self.incoming_sms_confirmation = None;
+        self.incoming_sms_list.clear();
+        self.smsc_address.clear();
+        self.cancel_multipart();
+    }
 
-        shared_in
-            .as_ref()
-            .read()
-            .await
-            .messaging_proxy
-            .as_ref()
-            .ok_or(Error::noneopt())?
-            .delete(&path)
-            .await?;
-        Ok(())
+    fn cancel_multipart(&mut self) {
+        let pending = std::mem::take(&mut self.outgoing_multipart);
+        if let Some(response) = self.response.clone() {
+            if !pending.is_empty() {
+                spawn(async move {
+                    for buf in pending.into_values() {
+                        answer_sms(&response, &buf.finish().1, RadioError::RADIO_NOT_AVAILABLE, 0);
+                    }
+                });
+            }
+        }
+    }
+
+    fn confirm_delivery(&mut self, success: bool) {
+        // There is no message ID in either GSM acknowledgement callback.
+        if let Some(tx) = self.incoming_sms_confirmation.take() {
+            let _ = tx.send(success);
+        }
     }
 
     async fn deliver_pdu_and_wait_ack(
         shared_in: &Arc<RwLock<RadioMessagingShared>>,
-        path: &OwnedObjectPath,
+        binding: u64,
         pdu_bytes: &[u8],
         is_status_report: bool,
     ) -> Result<(), Error> {
-        let lock = shared_in.read().await.incoming_sms_process_lock.clone();
-        loop {
-            /* Lock, so multiple tasks won't report messages simultaneously */
-            let _lock = lock.lock().await;
+        let (tx, mut rx) = oneshot::channel::<bool>();
+        {
             let mut shared = shared_in.write().await;
-            let ind = shared.indication.clone();
-            if ind.is_none() {
-                drop(shared);
-                info!("No IRadio callbacks registered when reporting SMS: {path}, retry in 5 seconds...");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                continue;
+            if !shared.modem_bound || shared.sms_binding != binding || !shared.memory_available {
+                return Err(Error::new("SMS delivery unavailable"));
             }
-            let (sms_processed, mut wait_sms_processed) = tokio::sync::mpsc::channel::<bool>(1);
-            shared.incoming_sms_confirmation = Some(sms_processed);
-            let ind = ind.ok_or(Error::noneopt())?;
-            if is_status_report {
-                ind.newSmsStatusReport(RadioIndicationType::UNSOLICITED, pdu_bytes)?;
+            let ind = shared.indication.clone().ok_or(Error::noneopt())?;
+            let sent = if is_status_report {
+                ind.newSmsStatusReport(RadioIndicationType::UNSOLICITED, pdu_bytes)
             } else {
-                ind.newSms(RadioIndicationType::UNSOLICITED, pdu_bytes)?;
-            }
-            drop(shared);
-
-            let result = timeout(Duration::from_secs(5), wait_sms_processed.recv()).await;
-            if result.is_err() {
-                error!("Timeout accepting incoming SMS: {path}");
-                continue;
-            }
-            break;
+                ind.newSms(RadioIndicationType::UNSOLICITED, pdu_bytes)
+            };
+            // The indication is oneway. Its ACK takes the same lock.
+            sent?;
+            shared.incoming_sms_confirmation = Some(tx);
         }
-        Ok(())
+        // A timeout is not an ACK. Keep this slot reserved until Android
+        // replies or callbacks are replaced. Never assign a late ACK to
+        // another message or resend a segment that could be in flight.
+        let ack = match timeout(Duration::from_secs(30), &mut rx).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                warn!("Android SMS acknowledgement pending, retaining modem copy");
+                rx.await
+            }
+        };
+        match ack {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::new("Android rejected incoming SMS")),
+            Err(_) => Err(Error::new("SMS callback disconnected")),
+        }
     }
 
-    /* must be a spawned async task */
     async fn handle_message_received(
         shared_in: Arc<RwLock<RadioMessagingShared>>,
         path: OwnedObjectPath,
+        binding: u64,
     ) -> Result<(), Error> {
-        /* Avoid duplicates */
         {
             let mut shared = shared_in.write().await;
-            if shared.incoming_sms_list.contains(&path) {
-                drop(shared);
-                info!("SMS message '{path}' was already processed");
+            if !shared.modem_bound || shared.sms_binding != binding || !shared.memory_available
+                || shared.indication.is_none() || shared.incoming_sms_list.contains(&path) {
                 return Ok(());
             }
             shared.incoming_sms_list.push(path.clone());
         }
-
-        let sms_proxy = {
-            let shared = shared_in.read().await;
-            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
-            SmsProxy::builder(conn).path(path.clone()).build().await?
-        };
-
-        info!("New SMS message receiving: {path}");
-
-        // Check current state before subscribing to changes to avoid missing already-RECEIVED SMS
-        match sms_proxy.state().await? {
-            RECEIVED => {}
-            RECEIVING => {
-                let mut stream = sms_proxy.receive_state_changed().await;
-                loop {
-                    let prop = stream.next().await;
-                    match prop.ok_or(Error::noneopt())?.get().await? {
-                        RECEIVING => continue,
-                        RECEIVED => break,
-                        s => {
-                            error!("Unknown SMS '{path}' state: {s}");
-                            return Ok(());
-                        }
-                    }
+        // Replacing callbacks can race a list refresh while the previous
+        // path is still busy. Re-check that path on the new callbacks.
+        loop {
+            let callbacks = shared_in.read().await.sms_callbacks;
+            let result = Self::deliver_incoming(&shared_in, &path, binding).await;
+            let mut shared = shared_in.write().await;
+            if shared.sms_binding == binding {
+                if result.is_err() && shared.sms_callbacks != callbacks && shared.memory_available {
+                    continue;
                 }
+                shared.incoming_sms_list.retain(|p| p != &path);
             }
-            s => {
-                error!("Unexpected SMS '{path}' state: {s}");
-                return Ok(());
-            }
+            return result;
         }
+    }
 
+    async fn deliver_incoming(
+        shared_in: &Arc<RwLock<RadioMessagingShared>>,
+        path: &OwnedObjectPath,
+        binding: u64,
+    ) -> Result<(), Error> {
+        let (conn, lock) = {
+            let shared = shared_in.read().await;
+            let modem = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?;
+            (modem.inner().connection().clone(), shared.incoming_sms_process_lock.clone())
+        };
+        let sms_proxy = SmsProxy::builder(&conn).path(path.clone()).build().await?;
+        // Subscribe before checking the state to avoid dropping a completion.
+        let mut stream = sms_proxy.receive_state_changed().await;
+        let mut state = sms_proxy.state().await?;
+        while state == RECEIVING {
+            let event = timeout(Duration::from_secs(60), stream.next()).await?;
+            state = event.ok_or(Error::noneopt())?.get().await?;
+        }
+        if state != RECEIVED { return Ok(()); }
+        // Serialize the entire SMS including every segment and status report.
+        let _guard = lock.lock().await;
+        let pdu_type = sms_proxy.pdu_type().await?;
+        if !matches!(pdu_type, mm_sms_pdu_type::DELIVER | mm_sms_pdu_type::STATUS_REPORT) {
+            return Err(Error::new("Unsupported incoming SMS type"));
+        }
         let number = sms_proxy.number().await?;
         let timestamp = sms_proxy.timestamp().await?;
         let smsc = sms_proxy.smsc().await.unwrap_or_default();
-        if !smsc.is_empty() {
-            let mut shared = shared_in.write().await;
-            if shared.smsc_address.is_empty() {
-                shared.smsc_address = smsc.clone();
-            }
-        }
+        // A sender's service centre is not our SIM's outbound SMSC.
         let smsc_prefix = build_smsc_prefix(&smsc);
-        let pdu_type = sms_proxy.pdu_type().await.unwrap_or(mm_sms_pdu_type::DELIVER);
 
         if pdu_type == mm_sms_pdu_type::STATUS_REPORT {
-            let msg_ref = sms_proxy.message_reference().await.unwrap_or(0) as u8;
+            let msg_ref = u8::try_from(sms_proxy.message_reference().await?)?;
             let discharge = sms_proxy.discharge_timestamp().await.unwrap_or_default();
-            let delivery_state = sms_proxy.delivery_state().await.unwrap_or(0) as u8;
+            let delivery_state = u8::try_from(sms_proxy.delivery_state().await?)?;
             let pdu = sms_status_report_encode(
                 msg_ref,
                 number.as_str(),
@@ -417,20 +483,27 @@ impl RadioMessagingShared {
             )?;
             let full_pdu = format!("{smsc_prefix}{pdu}");
             let pdu_bytes = hex_to_bytes(&full_pdu)?;
-            Self::deliver_pdu_and_wait_ack(&shared_in, &path, &pdu_bytes, true).await?;
+            Self::deliver_pdu_and_wait_ack(shared_in, binding, &pdu_bytes, true).await?;
         } else {
+            if !sms_proxy.data().await?.is_empty() {
+                return Err(Error::new("Binary SMS retained in modem storage"));
+            }
             let text = sms_proxy.text().await?;
-            info!("Received message from '{}' at '{}' ({} chars)", number, timestamp, text.chars().count());
+            info!("Incoming text SMS");
 
             let pdus = sms_deliver_encode(number.as_str(), text.as_str(), timestamp.as_str())?;
             for pdu in pdus {
                 let full_pdu = format!("{smsc_prefix}{pdu}");
                 let pdu_bytes = hex_to_bytes(&full_pdu)?;
-                Self::deliver_pdu_and_wait_ack(&shared_in, &path, &pdu_bytes, false).await?;
+                Self::deliver_pdu_and_wait_ack(shared_in, binding, &pdu_bytes, false).await?;
             }
         }
 
-        Self::delete_sms(shared_in, path).await?;
+        let shared = shared_in.read().await;
+        if !shared.modem_bound || shared.sms_binding != binding {
+            return Err(Error::new("Modem changed before SMS cleanup"));
+        }
+        shared.messaging_proxy.as_ref().ok_or(Error::noneopt())?.delete(path).await?;
         Ok(())
     }
 
@@ -526,164 +599,117 @@ impl RadioMessaging {
         message: &GsmSmsMessage,
         expect_more: bool,
     ) -> binder::Result<()> {
-        let respond_result = |resp: &Strong<dyn IRadioMessagingResponse>,
-                              err: RadioError,
-                              res: &SendSmsResult|
-         -> binder::Result<()> {
-            if expect_more {
-                resp.sendSmsExpectMoreResponse(&respond(serial, err), res)
-            } else {
-                resp.sendSmsResponse(&respond(serial, err), res)
-            }
+        let req = SmsTicket { serial, expect_more };
+        let (resp, binding, messaging, default_smsc) = {
+            let shared = shared!(&self);
+            (shared.response.clone().ok_or(Error::noneopt())?, shared.sms_binding,
+             shared.messaging_proxy.clone(), shared.smsc_address.clone())
         };
-
-        let decoded = match sms_submit_decode(message.pdu.as_str()) {
-            Ok(d) => d,
-            Err(e) => {
-                error!("Failed to decode SMS-SUBMIT PDU: {e:?}");
-                if let Some(resp) = &shared!(&self).response {
-                    let _ = respond_result(resp, RadioError::INVALID_ARGUMENTS, &def());
-                }
-                return Ok(());
-            }
+        let Some(messaging) = messaging else {
+            answer_sms(&resp, &[req], RadioError::RADIO_NOT_AVAILABLE, 0);
+            return Ok(());
         };
-
-        // Reassemble multipart SMS segments so ModemManager sends them as one concatenated SMS
-        let (destination, final_text, final_data, dlr) = if let Some(concat) = decoded.concat {
-            if concat.total_parts > 1 {
-                let mut shared = sharedmut!(&self);
-                let now = Instant::now();
-                shared
-                    .outgoing_multipart
-                    .retain(|_, v| now.duration_since(v.created) < Duration::from_secs(60));
-
-                let key = (decoded.destination.clone(), concat.ref_num, concat.total_parts);
-                let entry = shared.outgoing_multipart.entry(key.clone()).or_insert_with(|| {
-                    MultipartBuffer {
-                        parts: BTreeMap::new(),
-                        delivery_report_request: decoded.delivery_report_request,
-                        created: now,
-                    }
-                });
-                entry.parts.insert(concat.seq_num, decoded.text);
-                entry.delivery_report_request |= decoded.delivery_report_request;
-
-                if entry.parts.len() < concat.total_parts as usize {
-                    info!(
-                        "Buffered multipart SMS part {}/{} (ref={}) for '{}'",
-                        concat.seq_num, concat.total_parts, concat.ref_num, decoded.destination
-                    );
-                    if let Some(resp) = &shared.response {
-                        let sms_res = SendSmsResult {
-                            messageRef: concat.ref_num as i32,
-                            ackPDU: String::new(),
-                            errorCode: 0,
-                        };
-                        let _ = respond_result(resp, RadioError::NONE, &sms_res);
-                    }
+        let Ok(decoded) = sms_submit_decode(&message.pdu) else {
+            answer_sms(&resp, &[req], RadioError::INVALID_ARGUMENTS, 0);
+            return Ok(());
+        };
+        let smsc = if message.smscPdu.is_empty() || message.smscPdu == "00" {
+            default_smsc
+        } else {
+            match address_from_pdu(&message.smscPdu, true) {
+                Ok((number, n)) if n == message.smscPdu.len() => number,
+                _ => {
+                    answer_sms(&resp, &[req], RadioError::INVALID_ARGUMENTS, 0);
                     return Ok(());
                 }
-
-                let completed = shared.outgoing_multipart.remove(&key);
-                let (assembled, dlr) = match completed {
-                    Some(buf) => (
-                        buf.parts.into_values().collect::<String>(),
-                        buf.delivery_report_request,
-                    ),
-                    None => (String::new(), decoded.delivery_report_request),
-                };
-                (decoded.destination, assembled, None, dlr)
-            } else {
-                (decoded.destination, decoded.text, decoded.data, decoded.delivery_report_request)
             }
-        } else {
-            (decoded.destination, decoded.text, decoded.data, decoded.delivery_report_request)
         };
-
-        info!("Sending SMS to '{}' ({} chars, dlr={})", destination, final_text.chars().count(), dlr);
-
-        let result: Result<(), Error> = async {
-            let shared = shared!(&self);
-            let messaging_proxy = shared.messaging_proxy.as_ref().ok_or(Error::noneopt())?;
-            let smsc_override = clean_smsc_number(&message.smscPdu);
-            let smsc_to_use = if !smsc_override.is_empty() {
-                smsc_override
-            } else {
-                clean_smsc_number(&shared.smsc_address)
-            };
-
-            let mut sms_props: HashMap<&str, Value<'_>> = HashMap::new();
-            sms_props.insert("number", destination.into());
-            if let Some(bytes) = final_data {
-                sms_props.insert("data", Value::from(bytes));
-            } else {
-                sms_props.insert("text", final_text.into());
+        let mut delivery_report = decoded.delivery_report_request;
+        let (text, tickets) = if let Some(c) = decoded.concat.filter(|c| c.total_parts > 1) {
+            if decoded.data.is_some() {
+                answer_sms(&resp, &[req], RadioError::REQUEST_NOT_SUPPORTED, 0);
+                return Ok(());
             }
-            if dlr {
-                sms_props.insert("delivery-report-request", true.into());
+            let key = (decoded.destination.clone(), c.ref_num, c.total_parts);
+            let mut state = sharedmut!(&self);
+            if state.sms_binding != binding || !state.modem_bound {
+                drop(state);
+                answer_sms(&resp, &[req], RadioError::RADIO_NOT_AVAILABLE, 0);
+                return Ok(());
             }
-            if !smsc_to_use.is_empty() {
-                sms_props.insert("smsc", smsc_to_use.into());
-            }
-
-            let path = messaging_proxy.create(sms_props).await?;
-            info!("SMS created at {}", path.to_string());
-            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
-            let sms_proxy = SmsProxy::builder(conn).path(path).build().await?;
-            let shared_c = self.shared.clone();
-            spawn(async move {
-                let result: Result<(), Error> = async {
-                    let status = sms_proxy.send().await;
-                    let shared = shared_c.read().await;
-                    let resp = shared.response.as_ref().ok_or(Error::noneopt())?;
-                    if let Err(e) = status {
-                        error!("Failed to send SMS: {}, {}", serial, e);
-                        let err_res = SendSmsResult {
-                            messageRef: 0,
-                            ackPDU: String::new(),
-                            errorCode: -1,
-                        };
-                        if expect_more {
-                            resp.sendSmsExpectMoreResponse(
-                                &respond(serial, RadioError::SMS_SEND_FAIL_RETRY),
-                                &err_res,
-                            )?;
-                        } else {
-                            resp.sendSmsResponse(
-                                &respond(serial, RadioError::SMS_SEND_FAIL_RETRY),
-                                &err_res,
-                            )?;
-                        }
-                        return Ok(());
-                    }
-                    let msg_ref = sms_proxy.message_reference().await.unwrap_or(0) as i32;
-                    let ok_res = SendSmsResult {
-                        messageRef: msg_ref,
-                        ackPDU: String::new(),
-                        errorCode: 0,
-                    };
-                    info!("SMS sent: serial={}, ref={}", serial, msg_ref);
-                    if expect_more {
-                        resp.sendSmsExpectMoreResponse(
-                            &respond(serial, RadioError::NONE),
-                            &ok_res,
-                        )?;
-                    } else {
-                        resp.sendSmsResponse(&respond(serial, RadioError::NONE), &ok_res)?;
-                    }
-                    Ok(())
+            if !state.outgoing_multipart.contains_key(&key) {
+                if state.outgoing_multipart.len() >= 32 {
+                    drop(state);
+                    answer_sms(&resp, &[req], RadioError::NO_RESOURCES, 0);
+                    return Ok(());
                 }
-                .await;
-                result.unwrap_or_else(|e| e.log());
-            });
-
-            Ok(())
-        }
-        .await;
-        result?;
-
+                let created = Instant::now();
+                state.outgoing_multipart.insert(key.clone(), MultipartBuffer {
+                    parts: BTreeMap::new(), delivery_report_request: false, created,
+                    smsc: smsc.clone(),
+                });
+                let group = key.clone();
+                let shared = self.shared.clone();
+                let response = resp.clone();
+                spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    let mut state = shared.write().await;
+                    if state.outgoing_multipart.get(&group).is_some_and(|b| b.created == created) {
+                        if let Some(buf) = state.outgoing_multipart.remove(&group) {
+                            drop(state);
+                            answer_sms(&response, &buf.finish().1, RadioError::GENERIC_FAILURE, 0);
+                        }
+                    }
+                });
+            }
+            let buffer = state.outgoing_multipart.get_mut(&key).ok_or(Error::noneopt())?;
+            match buffer.insert(c.seq_num, c.total_parts, decoded.text, req, delivery_report, &smsc) {
+                Ok(false) => return Ok(()),
+                Err(()) => {
+                    let buf = state.outgoing_multipart.remove(&key).ok_or(Error::noneopt())?;
+                    drop(state);
+                    let (_, mut all) = buf.finish();
+                    all.push(req);
+                    answer_sms(&resp, &all, RadioError::INVALID_ARGUMENTS, 0);
+                    return Ok(());
+                }
+                Ok(true) => {}
+            }
+            let buf = state.outgoing_multipart.remove(&key).ok_or(Error::noneopt())?;
+            delivery_report = buf.delivery_report_request;
+            buf.finish()
+        } else {
+            (decoded.text, vec![req])
+        };
+        let shared = self.shared.clone();
+        spawn(async move {
+            let result: Result<i32, Error> = async {
+                let mut props = HashMap::<&str, Value<'_>>::new();
+                props.insert("number", decoded.destination.into());
+                if let Some(bytes) = decoded.data {
+                    props.insert("data", Value::from(bytes));
+                } else {
+                    props.insert("text", text.into());
+                }
+                if delivery_report { props.insert("delivery-report-request", true.into()); }
+                if !smsc.is_empty() { props.insert("smsc", smsc.into()); }
+                if shared.read().await.sms_binding != binding { return Err(Error::noneopt()); }
+                let path = messaging.create(props).await?;
+                let sms = SmsProxy::builder(messaging.inner().connection()).path(path).build().await?;
+                if shared.read().await.sms_binding != binding { return Err(Error::noneopt()); }
+                sms.send().await?;
+                Ok(sms.message_reference().await.unwrap_or(0) as i32)
+            }.await;
+            match result {
+                Ok(reference) => answer_sms(&resp, &tickets, RadioError::NONE, reference),
+                // A D-Bus timeout can also mean the modem already sent the
+                // SMS. Do not request automatic retransmission on ambiguity.
+                Err(_) => answer_sms(&resp, &tickets, RadioError::GENERIC_FAILURE, 0),
+            }
+        });
         Ok(())
     }
+
 }
 
 #[async_trait]
@@ -691,42 +717,24 @@ impl IRadioMessagingAsyncServer for RadioMessaging {
     async fn acknowledgeIncomingGsmSmsWithPdu(
         &self,
         serial: i32,
-        _success: bool,
+        success: bool,
         _ack_pdu: &str,
     ) -> binder::Result<()> {
         entry_check!(&self, serial, acknowledgeIncomingGsmSmsWithPduResponse);
 
-        let result: Result<(), Error> = async {
-            let shared = shared!(&self);
-            if let Some(confirmation) = &shared.incoming_sms_confirmation {
-                let _ = confirmation.send(true).await;
-            }
-            Ok(())
-        }
-        .await;
-        result?;
-
+        sharedmut!(&self).confirm_delivery(success);
         okay!(&self, serial, acknowledgeIncomingGsmSmsWithPduResponse)
     }
 
     async fn acknowledgeLastIncomingGsmSms(
         &self,
         serial: i32,
-        _success: bool,
+        success: bool,
         _cause: SmsAcknowledgeFailCause,
     ) -> binder::Result<()> {
         entry_check!(&self, serial, acknowledgeLastIncomingGsmSmsResponse);
 
-        let result: Result<(), Error> = async {
-            let shared = shared!(&self);
-            if let Some(confirmation) = &shared.incoming_sms_confirmation {
-                let _ = confirmation.send(true).await;
-            }
-            Ok(())
-        }
-        .await;
-        result?;
-
+        sharedmut!(&self).confirm_delivery(success);
         okay!(&self, serial, acknowledgeLastIncomingGsmSmsResponse)
     }
 
@@ -738,26 +746,10 @@ impl IRadioMessagingAsyncServer for RadioMessaging {
         not_implemented!(&self, serial, acknowledgeLastIncomingCdmaSmsResponse)
     }
 
-    async fn deleteSmsOnSim(&self, serial: i32, index: i32) -> binder::Result<()> {
-        entry_check!(&self, serial, deleteSmsOnSimResponse);
-        let result: Result<(), Error> = async {
-            let shared = shared!(&self);
-            let messaging_proxy = shared.messaging_proxy.as_ref().ok_or(Error::noneopt())?;
-            let path_str = format!("/org/freedesktop/ModemManager1/SMS/{index}");
-            let path = ObjectPath::try_from(path_str.as_str())
-                .map_err(|_| Error::new("Invalid SMS index"))?;
-            messaging_proxy.delete(&path).await?;
-            Ok(())
-        }
-        .await;
-        if let Err(e) = result {
-            error!("deleteSmsOnSim({index}) failed: {e:?}");
-            if let Some(resp) = &shared!(&self).response {
-                let _ = resp.deleteSmsOnSimResponse(&respond(serial, RadioError::GENERIC_FAILURE));
-            }
-            return Ok(());
-        }
-        okay!(&self, serial, deleteSmsOnSimResponse)
+    // A ModemManager object path has no SIM EF record index. Guessing
+    // one can delete an unrelated message from another storage.
+    async fn deleteSmsOnSim(&self, serial: i32, _index: i32) -> binder::Result<()> {
+        not_implemented!(&self, serial, deleteSmsOnSimResponse)
     }
 
     async fn deleteSmsOnRuim(&self, serial: i32, _index: i32) -> binder::Result<()> {
@@ -829,7 +821,16 @@ impl IRadioMessagingAsyncServer for RadioMessaging {
 
     async fn reportSmsMemoryStatus(&self, serial: i32, available: bool) -> binder::Result<()> {
         entry_check!(&self, serial, reportSmsMemoryStatusResponse);
-        sharedmut!(&self).memory_available = available;
+        let retry = {
+            let mut shared = sharedmut!(&self);
+            let retry = available && !shared.memory_available;
+            shared.memory_available = available;
+            retry
+        };
+        if retry {
+            let shared = self.shared.clone();
+            spawn(async move { RadioMessagingShared::query_pending_sms(&shared).await });
+        }
         okay!(&self, serial, reportSmsMemoryStatusResponse)
     }
 
@@ -900,7 +901,7 @@ impl IRadioMessagingAsyncServer for RadioMessaging {
     async fn setSmscAddress(&self, serial: i32, smsc: &str) -> binder::Result<()> {
         entry_check!(&self, serial, setSmscAddressResponse);
         let cleaned = clean_smsc_number(smsc);
-        info!("Setting SMSC address: '{}'", cleaned);
+        info!("Updating SMSC address");
         sharedmut!(&self).smsc_address = cleaned;
         okay!(&self, serial, setSmscAddressResponse)
     }
@@ -913,53 +914,8 @@ impl IRadioMessagingAsyncServer for RadioMessaging {
         not_implemented!(&self, serial, writeSmsToRuimResponse, 0)
     }
 
-    async fn writeSmsToSim(&self, serial: i32, sms_write_args: &SmsWriteArgs) -> binder::Result<()> {
-        entry_check!(&self, serial, writeSmsToSimResponse, 0);
-        let result: Result<i32, Error> = async {
-            let decoded = sms_submit_decode(sms_write_args.pdu.as_str())?;
-            let shared = shared!(&self);
-            let messaging_proxy = shared.messaging_proxy.as_ref().ok_or(Error::noneopt())?;
-            let smsc = clean_smsc_number(&sms_write_args.smsc);
-
-            let mut sms_props: HashMap<&str, Value<'_>> = HashMap::new();
-            sms_props.insert("number", decoded.destination.into());
-            if let Some(bytes) = decoded.data {
-                sms_props.insert("data", Value::from(bytes));
-            } else {
-                sms_props.insert("text", decoded.text.into());
-            }
-            if !smsc.is_empty() {
-                sms_props.insert("smsc", smsc.into());
-            }
-
-            let path = messaging_proxy.create(sms_props).await?;
-            let conn = shared.modem_proxy.as_ref().ok_or(Error::noneopt())?.inner().connection();
-            let sms_proxy = SmsProxy::builder(conn).path(path.clone()).build().await?;
-            sms_proxy.store(mm_sms_storage::SM).await?;
-
-            let index = path
-                .as_str()
-                .rsplit('/')
-                .next()
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(0);
-            Ok(index)
-        }
-        .await;
-
-        match result {
-            Ok(index) => okay!(&self, serial, writeSmsToSimResponse, index),
-            Err(e) => {
-                error!("writeSmsToSim failed: {e:?}");
-                if let Some(resp) = &shared!(&self).response {
-                    let _ = resp.writeSmsToSimResponse(
-                        &respond(serial, RadioError::GENERIC_FAILURE),
-                        0,
-                    );
-                }
-                Ok(())
-            }
-        }
+    async fn writeSmsToSim(&self, serial: i32, _sms_write_args: &SmsWriteArgs) -> binder::Result<()> {
+        not_implemented!(&self, serial, writeSmsToSimResponse, 0)
     }
 
     async fn setResponseFunctions(
@@ -971,10 +927,14 @@ impl IRadioMessagingAsyncServer for RadioMessaging {
 
         {
             let mut shared = sharedmut!(&self);
+            shared.incoming_sms_confirmation = None;
+            shared.cancel_multipart();
+            shared.sms_callbacks = shared.sms_callbacks.wrapping_add(1);
             shared.response = Some(radio_response.clone());
             shared.indication = Some(radio_indication.clone());
         }
-
+        let shared = self.shared.clone();
+        spawn(async move { RadioMessagingShared::query_pending_sms(&shared).await });
         Ok(())
     }
 }

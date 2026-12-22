@@ -48,7 +48,15 @@ fn parse_udh(pdu: &str) -> Result<(usize, Option<SmsConcatInfo>), Error> {
         let iedl = usize::from_str_radix(&pdu[pos * 2 + 2..pos * 2 + 4], 16)?;
         pos += 2;
         if pos + iedl > udh_bytes {
-            break;
+            return Err(Error::new("Truncated SMS header element"));
+        }
+        // ModemManager reconstructs the TPDU from text/data. Dropping an
+        // application port or language table would silently change meaning.
+        if !matches!(iei, 0 | 8) {
+            return Err(Error::new("Unsupported SMS header element"));
+        }
+        if concat.is_some() || iedl != if iei == 0 { 3 } else { 4 } {
+            return Err(Error::new("Invalid concatenation header"));
         }
         if iei == 0x00 && iedl == 3 {
             // 8-bit concatenated SMS reference
@@ -67,14 +75,21 @@ fn parse_udh(pdu: &str) -> Result<(usize, Option<SmsConcatInfo>), Error> {
                 concat = Some(SmsConcatInfo { ref_num, total_parts, seq_num });
             }
         }
+        if concat.is_none() {
+            return Err(Error::new("Invalid segment sequence"));
+        }
         pos += iedl;
     }
 
+    if pos != udh_bytes { return Err(Error::new("Trailing UDH byte")); }
     Ok((udh_bytes, concat))
 }
 
 pub(crate) fn sms_submit_decode(in_pdu: &str) -> Result<DecodedSmsSubmit, Error> {
     let mut pdu = in_pdu;
+    if pdu.len() % 2 != 0 || !pdu.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::new("Malformed SMS-SUBMIT hex"));
+    }
     if pdu.len() < 4 {
         return Err(Error::new("SMS-SUBMIT PDU too short"));
     }
@@ -107,7 +122,7 @@ pub(crate) fn sms_submit_decode(in_pdu: &str) -> Result<DecodedSmsSubmit, Error>
     }
 
     // TP-PID (protocol identifier)
-    let _tp_pid = u8::from_str_radix(&pdu[..2], 16)?;
+    let tp_pid = u8::from_str_radix(&pdu[..2], 16)?;
     pdu = &pdu[2..];
 
     // TP-DCS (data coding scheme)
@@ -135,6 +150,9 @@ pub(crate) fn sms_submit_decode(in_pdu: &str) -> Result<DecodedSmsSubmit, Error>
     let encoding_is_8bit = tp_dcs_encoding == 0b01;
     let encoding_is_ucs2 = tp_dcs_encoding == 0b10;
 
+    if !matches!(tp_dcs, 0 | 4 | 8) || tp_pid != 0 || pdu.len() > 280 {
+        return Err(Error::new("Unsupported SMS coding, protocol or length"));
+    }
     let (udh_bytes, concat) = if tp_udhi { parse_udh(pdu)? } else { (0, None) };
 
     let mut text = String::new();
@@ -147,7 +165,8 @@ pub(crate) fn sms_submit_decode(in_pdu: &str) -> Result<DecodedSmsSubmit, Error>
         }
         let udh_septets = div_round_up(udh_bytes * 8, 7);
         let fill_bits = udh_septets * 7 - udh_bytes * 8;
-        let text_septets = tp_udl.saturating_sub(udh_septets);
+        let text_septets = tp_udl.checked_sub(udh_septets)
+            .ok_or(Error::new("GSM-7 header exceeds user data"))?;
         if udh_bytes <= total_ud_bytes && text_septets > 0 {
             let payload_hex = &pdu[udh_bytes * 2..total_ud_bytes * 2];
             text = gsm7_pdu_to_string_with_offset(payload_hex, fill_bits, text_septets)?;
@@ -158,15 +177,15 @@ pub(crate) fn sms_submit_decode(in_pdu: &str) -> Result<DecodedSmsSubmit, Error>
             return Err(Error::new("UCS-2 user data truncated"));
         }
         let payload_bytes = tp_udl - udh_bytes;
+        if payload_bytes % 2 != 0 { return Err(Error::new("Odd UCS-2 length")); }
         let payload_hex = &pdu[udh_bytes * 2..tp_udl * 2];
         let mut units = Vec::with_capacity(payload_bytes / 2);
         for i in 0..payload_bytes / 2 {
             let u = u16::from_str_radix(&payload_hex[i * 4..i * 4 + 4], 16)?;
             units.push(u);
         }
-        text = char::decode_utf16(units)
-            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect();
+        text = String::from_utf16(&units)
+            .map_err(|_| Error::new("Invalid UCS-2 message"))?;
         pdu = &pdu[tp_udl * 2..];
     } else if encoding_is_8bit {
         if pdu.len() < tp_udl * 2 || tp_udl < udh_bytes {

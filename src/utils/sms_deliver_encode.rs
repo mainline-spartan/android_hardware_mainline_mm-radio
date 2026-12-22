@@ -60,7 +60,7 @@ pub(crate) fn sms_deliver_encode(
     }
 
     let chunks = split_utf16_chunks(&units, MAX_UCS2_CONCAT_UNITS);
-    let total = std::cmp::min(chunks.len(), 255) as u8;
+    let total = u8::try_from(chunks.len()).map_err(|_| Error::new("Too many SMS segments"))?;
     let ref_num = CONCAT_REF.fetch_add(1, Ordering::Relaxed);
     let mut pdus = Vec::with_capacity(total as usize);
 
@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(pdus.len(), 1);
         assert_eq!(
             pdus[0],
-            "000ED0E474D81C0EBB0100081110113152140016006400690061006600610061006E002E0063006F006D"
+            "000DD0E474D81C0EBB0100081110113152140016006400690061006600610061006E002E0063006F006D"
         );
 
         let text = "Послуга тимчасово недоступна. Спробуйте будь ласка пізніше.";
