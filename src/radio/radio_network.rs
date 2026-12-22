@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+static N1_MODE_ENABLED: AtomicBool = AtomicBool::new(true);
 /*
  * mm-radio HAL (https://github.com/GloDroid/mm-radio)
  *
@@ -5,6 +7,7 @@
  * Copyright (C) 2023 The GloDroid Project
  */
 
+use super::network_modes;
 use crate::{
     mm_zbus::{
         mm_modem_3gpp_proxy::Modem3gppProxy, mm_modem_proxy::ModemProxy,
@@ -13,23 +16,23 @@ use crate::{
     utils::{
         error::Error,
         iradio::{
-            declare_async_iradio, def, entry_check, ind, invalid_arg, not_implemented, okay,
+            declare_async_iradio, def, entry_check, ind, invalid_arg, not_implemented, okay, resp_err,
             shared, sharedmut,
         },
     },
 };
 use android_hardware_radio::aidl::android::hardware::radio::{
-    AccessNetwork::*, RadioAccessFamily::*, RadioIndicationType::*, RadioTechnology::*,
+    AccessNetwork::*, RadioIndicationType::*, RadioTechnology::*,
     RadioTechnologyFamily::*,
 };
 use android_hardware_radio_network::aidl::android::hardware::radio::network::{
     AccessTechnologySpecificInfo::*, CdmaRoamingType::*, CdmaSignalStrength::*,
-    CellConnectionStatus::*, CellIdentity::*, CellIdentityGsm::*, CellIdentityLte::*,
-    CellIdentityWcdma::*, CellInfo::*, CellInfoGsm::*, CellInfoLte::*,
-    CellInfoRatSpecificInfo::CellInfoRatSpecificInfo::{Gsm, Lte, Wcdma},
+    CellConnectionStatus::*, CellIdentity::*, CellIdentityGsm::*, CellIdentityLte::*, CellIdentityNr::*,
+    CellIdentityWcdma::*, CellInfo::*, CellInfoGsm::*, CellInfoLte::*, CellInfoNr::*,
+    CellInfoRatSpecificInfo::CellInfoRatSpecificInfo::{Gsm, Lte, Nr, Wcdma},
     CellInfoWcdma::*, EutranRegistrationInfo::*, EvdoSignalStrength::*, GsmSignalStrength::*,
     IRadioNetwork::*, IRadioNetworkIndication::*, IRadioNetworkResponse::*, LteSignalStrength::*,
-    LteVopsInfo::*, NetworkScanRequest::*, NrDualConnectivityState::*, NrSignalStrength::*,
+    LteVopsInfo::*, NetworkScanRequest::*, NrDualConnectivityState::*, NrIndicators::*, NrSignalStrength::*,
     OperatorInfo::*, RadioAccessSpecifier::*, RadioBandMode::*, RegState::*, RegStateResult::*,
     SignalStrength::*, SignalThresholdInfo::*, TdscdmaSignalStrength::*, UsageSetting::*,
     WcdmaSignalStrength::*,
@@ -45,25 +48,15 @@ use std::sync::Arc;
 use zbus::export::async_trait::async_trait;
 use zbus::zvariant::OwnedValue;
 
-const RAF_2G: i32 =
-    RadioAccessFamily::GSM.0 | RadioAccessFamily::GPRS.0 | RadioAccessFamily::EDGE.0;
-const RAF_3G: i32 = RadioAccessFamily::UMTS.0
-    | RadioAccessFamily::HSDPA.0
-    | RadioAccessFamily::HSUPA.0
-    | RadioAccessFamily::HSPA.0
-    | RadioAccessFamily::HSPAP.0;
-const RAF_4G: i32 = RadioAccessFamily::LTE.0;
-
-// MMModemMode bitmask
-const MM_MODE_NONE: u32 = 0;
-const MM_MODE_2G: u32 = 1 << 1;
-const MM_MODE_3G: u32 = 1 << 2;
-const MM_MODE_4G: u32 = 1 << 3;
+// MMModemAccessTechnology. LTE+NR is an LTE anchor, not standalone 5G.
+const TECH_LTE: u32 = 1 << 14;
+const TECH_NR: u32 = 1 << 15;
 
 // MMCellType
 const MM_CELL_TYPE_GSM: u32 = 2;
 const MM_CELL_TYPE_UMTS: u32 = 3;
 const MM_CELL_TYPE_LTE: u32 = 5;
+const MM_CELL_TYPE_NR: u32 = 6;
 
 fn empty_lte_signal() -> LteSignalStrength {
     LteSignalStrength {
@@ -85,6 +78,20 @@ fn empty_gsm_signal() -> GsmSignalStrength {
     GsmSignalStrength { signalStrength: 99, bitErrorRate: 99, timingAdvance: i32::MAX }
 }
 
+fn empty_nr_signal() -> NrSignalStrength {
+    NrSignalStrength {
+        ssRsrp: i32::MAX,
+        ssRsrq: i32::MAX,
+        ssSinr: i32::MAX,
+        csiRsrp: i32::MAX,
+        csiRsrq: i32::MAX,
+        csiSinr: i32::MAX,
+        csiCqiTableIndex: i32::MAX,
+        csiCqiReport: vec![],
+        timingAdvance: i32::MAX,
+    }
+}
+
 fn empty_signal_strength() -> SignalStrength {
     SignalStrength {
         gsm: empty_gsm_signal(),
@@ -93,17 +100,7 @@ fn empty_signal_strength() -> SignalStrength {
         lte: empty_lte_signal(),
         tdscdma: TdscdmaSignalStrength { signalStrength: 99, bitErrorRate: 99, rscp: i32::MAX },
         wcdma: empty_wcdma_signal(),
-        nr: NrSignalStrength {
-            ssRsrp: i32::MAX,
-            ssRsrq: i32::MAX,
-            ssSinr: i32::MAX,
-            csiRsrp: i32::MAX,
-            csiRsrq: i32::MAX,
-            csiSinr: i32::MAX,
-            csiCqiTableIndex: i32::MAX,
-            csiCqiReport: vec![],
-            timingAdvance: i32::MAX,
-        },
+        nr: empty_nr_signal(),
     }
 }
 
@@ -211,11 +208,33 @@ fn dict_bool(map: &HashMap<String, OwnedValue>, key: &str) -> bool {
 }
 
 fn split_plmn(plmn: &str) -> (String, String) {
-    if plmn.len() >= 5 {
+    if (5..=6).contains(&plmn.len()) && plmn.bytes().all(|c| c.is_ascii_digit()) {
         (plmn[..3].to_string(), plmn[3..].to_string())
     } else {
         (String::new(), String::new())
     }
+}
+
+fn nr_metric(value: Option<f64>, sign: f64, min: i32, max: i32) -> i32 {
+    value.map(|v| (v * sign).round())
+        .filter(|v| v.is_finite() && *v >= min as f64 && *v <= max as f64)
+        .map(|v| v as i32)
+        .unwrap_or(i32::MAX)
+}
+
+fn nr_signal(map: &HashMap<String, OwnedValue>) -> NrSignalStrength {
+    // MM reports signed dBm/dB. Android negates SS-RSRP and SS-RSRQ.
+    NrSignalStrength {
+        ssRsrp: nr_metric(dict_f64(map, "rsrp"), -1.0, 44, 140),
+        ssRsrq: nr_metric(dict_f64(map, "rsrq"), -1.0, -20, 43),
+        ssSinr: nr_metric(dict_f64(map, "sinr").or_else(|| dict_f64(map, "snr")), 1.0, -23, 40),
+        ..empty_nr_signal()
+    }
+}
+
+fn nr_hex(value: Option<String>, max: i64) -> Option<i64> {
+    let text = value?;
+    i64::from_str_radix(text.trim_start_matches("0x"), 16).ok().filter(|v| (0..=max).contains(v))
 }
 
 fn mm_cell_to_android(
@@ -241,6 +260,24 @@ fn mm_cell_to_android(
     };
 
     match cell_type {
+        MM_CELL_TYPE_NR => {
+            let ci = CellIdentityNr {
+                mcc,
+                mnc,
+                nci: nr_hex(dict_str(cell, "ci"), 0xf_ffff_ffff).unwrap_or(i64::MAX),
+                pci: nr_hex(dict_str(cell, "physical-ci"), 1007).map_or(i32::MAX, |v| v as i32),
+                tac: nr_hex(dict_str(cell, "tac"), 0xff_ffff).map_or(i32::MAX, |v| v as i32),
+                nrarfcn: dict_u32(cell, "nrarfcn").filter(|v| *v <= 3_279_165)
+                    .map_or(i32::MAX, |v| v as i32),
+                operatorNames: op_names,
+                ..Default::default()
+            };
+            Some(CellInfo {
+                registered: serving,
+                connectionStatus: conn_status,
+                ratSpecificInfo: Nr(CellInfoNr { cellIdentityNr: ci, signalStrengthNr: nr_signal(cell) }),
+            })
+        }
         MM_CELL_TYPE_LTE => {
             let mut ss = empty_lte_signal();
             if let Some(rsrp) = dict_f64(cell, "rsrp") {
@@ -337,7 +374,13 @@ fn mm_cell_to_android(
 }
 
 fn access_tech_to_rat(tech_mask: u32, registered: bool) -> RadioTechnology {
-    if (tech_mask & (1 << 14)) != 0 {
+    if tech_mask == u32::MAX {
+        RadioTechnology::UNKNOWN
+    } else if tech_mask & TECH_LTE != 0 {
+        RadioTechnology::LTE
+    } else if tech_mask & TECH_NR != 0 {
+        RadioTechnology::NR
+    } else if tech_mask & ((1 << 16) | (1 << 17)) != 0 {
         RadioTechnology::LTE
     } else if (tech_mask & (1 << 9)) != 0 {
         RadioTechnology::HSPAP
@@ -405,6 +448,9 @@ impl RadioNetwork {
         };
         let mut ss = empty_signal_strength();
         if let Some(sp) = sp {
+            if let Ok(m) = sp.nr5g().await {
+                ss.nr = nr_signal(&m);
+            }
             if let Ok(m) = sp.lte().await {
                 if let Some(lte) = parse_lte_signal(&m) {
                     ss.lte = lte;
@@ -491,8 +537,13 @@ impl RadioNetwork {
             self.fetch_cell_info_list()
                 .await
                 .into_iter()
-                .find(|c| c.registered)
+                .find(|c| c.registered && match &c.ratSpecificInfo {
+                    Nr(_) => rat == RadioTechnology::NR,
+                    Lte(_) => rat == RadioTechnology::LTE,
+                    _ => rat != RadioTechnology::NR && rat != RadioTechnology::LTE,
+                })
                 .map(|c| match c.ratSpecificInfo {
+                    Nr(v) => CellIdentity::Nr(v.cellIdentityNr),
                     Lte(v) => CellIdentity::Lte(v.cellIdentityLte),
                     Wcdma(v) => CellIdentity::Wcdma(v.cellIdentityWcdma),
                     Gsm(v) => CellIdentity::Gsm(v.cellIdentityGsm),
@@ -511,6 +562,16 @@ impl RadioNetwork {
                 status: STATUS_CURRENT,
             };
             match rat {
+                RadioTechnology::NR => CellIdentity::Nr(CellIdentityNr {
+                    mcc,
+                    mnc,
+                    nci: i64::MAX,
+                    pci: i32::MAX,
+                    tac: i32::MAX,
+                    nrarfcn: i32::MAX,
+                    operatorNames: op_names,
+                    ..Default::default()
+                }),
                 RadioTechnology::LTE => CellIdentity::Lte(CellIdentityLte {
                     mcc,
                     mnc,
@@ -552,8 +613,17 @@ impl RadioNetwork {
             }
         });
 
-        let access_info = if rat == RadioTechnology::LTE {
+        let dual = registered && tech_mask & TECH_NR != 0;
+        let access_info = if rat == RadioTechnology::NR {
+            // IMS/VoNR support cannot be inferred from packet registration.
+            AccessTechnologySpecificInfo::NgranNrVopsInfo(Default::default())
+        } else if rat == RadioTechnology::LTE {
             AccessTechnologySpecificInfo::EutranInfo(EutranRegistrationInfo {
+                nrIndicators: NrIndicators {
+                    isEndcAvailable: dual,
+                    isDcNrRestricted: false,
+                    isNrAvailable: dual,
+                },
                 lteVopsInfo: LteVopsInfo { isVopsSupported: false, isEmcBearerSupported: false },
                 ..Default::default()
             })
@@ -602,6 +672,7 @@ impl RadioNetworkShared {
                     )
                 };
                 let _ = sp.setup(5).await;
+                let mut nr_prop = sp.receive_nr5g_changed().await;
                 let mut lte_prop = sp.receive_lte_changed().await;
                 let mut umts_prop = sp.receive_umts_changed().await;
                 let mut gsm_prop = sp.receive_gsm_changed().await;
@@ -617,20 +688,27 @@ impl RadioNetworkShared {
                             }
                         },
                         t = tech_prop.next().fuse() => {
-                            let _ = t.ok_or(Error::noneopt())?.get().await?;
+                            let tech = t.ok_or(Error::noneopt())?.get().await?;
+                            {
+                                let mut shared = shared_cl.write().await;
+                                if tech & TECH_NR == 0 { shared.signal_strength.nr = empty_nr_signal(); }
+                                if tech & TECH_LTE == 0 { shared.signal_strength.lte = empty_lte_signal(); }
+                            }
                             let shared = shared_cl.read().await;
                             if let Some(ind) = &shared.indication {
                                 let _ = ind.networkStateChanged(RadioIndicationType::UNSOLICITED);
                             }
                         },
+                        e = nr_prop.next().fuse() => {
+                            if let Ok(state) = e.ok_or(Error::noneopt())?.get().await {
+                                shared_cl.write().await.signal_strength.nr = nr_signal(&state);
+                                Self::notify_frontend(&shared_cl).await?;
+                            }
+                        },
                         e = lte_prop.next().fuse() => {
-                            let state = e.ok_or(Error::noneopt())?.get().await?;
-                            if let Some(lte) = parse_lte_signal(&state) {
-                                {
-                                    let mut shared = shared_cl.write().await;
-                                    shared.signal_strength = empty_signal_strength();
-                                    shared.signal_strength.lte = lte;
-                                }
+                            if let Ok(state) = e.ok_or(Error::noneopt())?.get().await {
+                                shared_cl.write().await.signal_strength.lte =
+                                    parse_lte_signal(&state).unwrap_or_else(empty_lte_signal);
                                 Self::notify_frontend(&shared_cl).await?;
                             }
                         },
@@ -693,27 +771,18 @@ impl RadioNetworkShared {
 impl IRadioNetworkAsyncServer for RadioNetwork {
     async fn getAllowedNetworkTypesBitmap(&self, serial: i32) -> binder::Result<()> {
         entry_check!(&self, serial, getAllowedNetworkTypesBitmapResponse, 0);
-        let mp = shared!(&self).modem_proxy.clone();
-        let bitmap = if let Some(mp) = mp {
-            match mp.current_modes().await {
-                Ok((allowed, _preferred)) => {
-                    let mut b = 0i32;
-                    if (allowed & MM_MODE_2G) != 0 {
-                        b |= RAF_2G;
-                    }
-                    if (allowed & MM_MODE_3G) != 0 {
-                        b |= RAF_3G;
-                    }
-                    if (allowed & MM_MODE_4G) != 0 {
-                        b |= RAF_4G;
-                    }
-                    if b == 0 { RAF_2G | RAF_3G | RAF_4G } else { b }
-                }
-                Err(_) => RAF_2G | RAF_3G | RAF_4G,
-            }
-        } else {
-            RAF_2G | RAF_3G | RAF_4G
+        let proxy = shared!(&self).modem_proxy.clone();
+        let Some(mp) = proxy else {
+            return resp_err!(&self, serial, RadioError::RADIO_NOT_AVAILABLE, getAllowedNetworkTypesBitmapResponse, 0);
         };
+        let Ok((mut allowed, _)) = mp.current_modes().await else {
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, getAllowedNetworkTypesBitmapResponse, 0);
+        };
+        if allowed == u32::MAX {
+            allowed = network_modes::supported(&mp.supported_modes().await.unwrap_or_default(),
+                mp.current_capabilities().await.unwrap_or_default());
+        }
+        let bitmap = network_modes::to_raf(allowed);
         okay!(&self, serial, getAllowedNetworkTypesBitmapResponse, bitmap)
     }
 
@@ -837,37 +906,21 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
         network_type_bitmap: i32,
     ) -> binder::Result<()> {
         entry_check!(&self, serial, setAllowedNetworkTypesBitmapResponse);
-        let mut allowed: u32 = 0;
-        if (network_type_bitmap & RAF_2G) != 0 {
-            allowed |= MM_MODE_2G;
-        }
-        if (network_type_bitmap & RAF_3G) != 0 {
-            allowed |= MM_MODE_3G;
-        }
-        if (network_type_bitmap & RAF_4G) != 0 {
-            allowed |= MM_MODE_4G;
-        }
-        if allowed == 0 {
-            allowed = MM_MODE_2G | MM_MODE_3G | MM_MODE_4G;
-        }
-        let preferred: u32 = if allowed.count_ones() <= 1 {
-            MM_MODE_NONE
-        } else if (allowed & MM_MODE_4G) != 0 {
-            MM_MODE_4G
-        } else if (allowed & MM_MODE_3G) != 0 {
-            MM_MODE_3G
-        } else {
-            MM_MODE_NONE
+        let proxy = shared!(&self).modem_proxy.clone();
+        let Some(mp) = proxy else {
+            return resp_err!(&self, serial, RadioError::RADIO_NOT_AVAILABLE, setAllowedNetworkTypesBitmapResponse);
         };
-        info!(
-            "setAllowedNetworkTypesBitmap: bitmap=0x{:x} -> allowed=0x{:x} preferred=0x{:x}",
-            network_type_bitmap, allowed, preferred
-        );
-        let mp = shared!(&self).modem_proxy.clone();
-        if let Some(mp) = mp {
-            if let Err(e) = mp.set_current_modes(&(allowed, preferred)).await {
-                warn!("set_current_modes(0x{:x}, 0x{:x}) failed: {}", allowed, preferred, e);
-            }
+        let modes = mp.supported_modes().await.unwrap_or_default();
+        let caps = mp.current_capabilities().await.unwrap_or_default();
+        let Some(mode) = network_modes::choose(network_type_bitmap, &modes, caps) else {
+            warn!("No compatible modem modes for RAF 0x{:x}", network_type_bitmap);
+            return resp_err!(&self, serial, RadioError::MODE_NOT_SUPPORTED, setAllowedNetworkTypesBitmapResponse);
+        };
+        info!("Requested RAF 0x{:x}, selected modes 0x{:x}, preference 0x{:x}",
+            network_type_bitmap, mode.0, mode.1);
+        if mp.current_modes().await.ok() != Some(mode) && mp.set_current_modes(&mode).await.is_err() {
+            warn!("Modem rejected selected network modes");
+            return resp_err!(&self, serial, RadioError::MODEM_ERR, setAllowedNetworkTypesBitmapResponse);
         }
         okay!(&self, serial, setAllowedNetworkTypesBitmapResponse)
     }
@@ -1090,11 +1143,14 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
     }
 
     async fn isN1ModeEnabled(&self, serial: i32) -> binder::Result<()> {
-        not_implemented!(&self, serial, isN1ModeEnabledResponse, false)
+        entry_check!(&self, serial, isN1ModeEnabledResponse, false);
+        okay!(&self, serial, isN1ModeEnabledResponse, N1_MODE_ENABLED.load(Ordering::Relaxed))
     }
 
-    async fn setN1ModeEnabled(&self, serial: i32, _enable: bool) -> binder::Result<()> {
-        not_implemented!(&self, serial, setN1ModeEnabledResponse)
+    async fn setN1ModeEnabled(&self, serial: i32, enable: bool) -> binder::Result<()> {
+        entry_check!(&self, serial, setN1ModeEnabledResponse);
+        N1_MODE_ENABLED.store(enable, Ordering::Relaxed);
+        okay!(&self, serial, setN1ModeEnabledResponse)
     }
 
     async fn isCellularIdentifierTransparencyEnabled(&self, serial: i32) -> binder::Result<()> {
