@@ -14,6 +14,7 @@ pub(crate) mod radio_modem;
 pub(crate) mod radio_network;
 pub(crate) mod radio_sim;
 pub(crate) mod radio_voice;
+pub(crate) mod rtnl;
 
 pub(crate) mod network_modes {
     //! Translate Android RAF bitmaps and ModemManager (allowed, preferred) pairs.
