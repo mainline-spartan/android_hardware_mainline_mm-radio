@@ -271,8 +271,8 @@ fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Resul
             }.await;
             if let Err(err) = result {
                 err.log();
-                info!("Failed to subscribe to modemmanager events. Retry in 10s.");
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                info!("Failed to subscribe to modemmanager events. Retry in 2s.");
+                tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             };
             break;
