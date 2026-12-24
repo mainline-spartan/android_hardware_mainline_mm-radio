@@ -203,10 +203,28 @@ fn spawn_object_manager(rhmarg: &Arc<RadioHalManager>, cbks: Callbacks) -> Resul
                 let omproxy = omproxy.clone();
                 let added = block_on(omproxy.receive_interfaces_added())?;
                 let removed = block_on(omproxy.receive_interfaces_removed())?;
+                let owner = block_on(omproxy.inner().receive_owner_changed())?;
                 let mut added = added;
                 let mut removed = removed;
+                let mut owner = owner;
                 loop {
                     select! {
+                        o = owner.next().fuse() => {
+                            // Without an owner ModemManager is gone, and it can't tell us any more
+                            // that its modems are. Let go of them, otherwise the slot stays taken
+                            // and the modem of the next ModemManager is refused.
+                            let o = o.ok_or(Error::noneopt())?;
+                            if o.is_some() {
+                                continue;
+                            }
+                            info!("ModemManager is gone");
+                            let mut objects = rhm.objects.lock().map_err(|_| Error::poisoned())?;
+                            for path in objects.drain(..) {
+                                if let Err(e) = (cbks.modem_removed)(&rhm, &path) {
+                                    e.log();
+                                }
+                            }
+                        },
                         e = added.next().fuse() => {
                             let e = e.ok_or(Error::noneopt())?;
                             let path = e.args()?.object_path;
