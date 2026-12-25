@@ -31,7 +31,8 @@ use android_hardware_radio_network::aidl::android::hardware::radio::network::{
     CellIdentityWcdma::*, CellInfo::*, CellInfoGsm::*, CellInfoLte::*, CellInfoNr::*,
     CellInfoRatSpecificInfo::CellInfoRatSpecificInfo::{Gsm, Lte, Nr, Wcdma},
     CellInfoWcdma::*, EutranRegistrationInfo::*, EvdoSignalStrength::*, GsmSignalStrength::*,
-    IRadioNetwork::*, IRadioNetworkIndication::*, IRadioNetworkResponse::*, LteSignalStrength::*,
+    IRadioNetwork::*, IRadioNetworkIndication::*, IRadioNetworkResponse::*, IndicationFilter::*,
+    LteSignalStrength::*,
     LteVopsInfo::*, NetworkScanRequest::*, NrDualConnectivityState::*, NrIndicators::*, NrSignalStrength::*,
     OperatorInfo::*, RadioAccessSpecifier::*, RadioBandMode::*, RegState::*, RegStateResult::*,
     SignalStrength::*, SignalThresholdInfo::*, TdscdmaSignalStrength::*, UsageSetting::*,
@@ -47,6 +48,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use zbus::export::async_trait::async_trait;
 use zbus::zvariant::OwnedValue;
+
+// Seconds between two questions for the signal, while Android wants to know it. Every question
+// wakes the modem for some seconds.
+const SIGNAL_RATE: u32 = 10;
 
 // MMModemAccessTechnology. LTE+NR is an LTE anchor, not standalone 5G.
 const TECH_LTE: u32 = 1 << 14;
@@ -415,6 +420,7 @@ pub struct RadioNetworkShared {
     signal_proxy: Option<SignalProxy<'static>>,
 
     signal_strength: SignalStrength,
+    signal_wanted: bool,
     usage_setting: UsageSetting,
     manual_selection: bool,
 }
@@ -429,6 +435,7 @@ impl Default for RadioNetworkShared {
             modem_3gpp_proxy: None,
             signal_proxy: None,
             signal_strength: empty_signal_strength(),
+            signal_wanted: true,
             usage_setting: UsageSetting::VOICE_CENTRIC,
             manual_selection: false,
         }
@@ -447,29 +454,38 @@ impl RadioNetwork {
             shared.signal_proxy.clone()
         };
         let mut ss = empty_signal_strength();
+        let mut any = false;
         if let Some(sp) = sp {
             if let Ok(m) = sp.nr5g().await {
+                any |= !m.is_empty();
                 ss.nr = nr_signal(&m);
             }
             if let Ok(m) = sp.lte().await {
                 if let Some(lte) = parse_lte_signal(&m) {
+                    any = true;
                     ss.lte = lte;
                 }
             }
             if let Ok(m) = sp.umts().await {
                 if let Some(wcdma) = parse_umts_signal(&m) {
+                    any = true;
                     ss.wcdma = wcdma;
                 }
             }
             if let Ok(m) = sp.gsm().await {
                 if let Some(gsm) = parse_gsm_signal(&m) {
+                    any = true;
                     ss.gsm = gsm;
                 }
             }
         }
+        // ModemManager has no values while nobody asks for them, and none right after somebody
+        // starts to. The last ones are cleared when the modem loses the network.
         let mut shared = self.shared.write().await;
-        shared.signal_strength = ss.clone();
-        ss
+        if any {
+            shared.signal_strength = ss;
+        }
+        shared.signal_strength.clone()
     }
 
     async fn fetch_cell_info_list(&self) -> Vec<CellInfo> {
@@ -659,19 +675,20 @@ impl RadioNetworkShared {
             shared.signal_strength = empty_signal_strength();
             shared.modem_bound = true;
         }
-        /* Enable periodic signal polling (5s) and subscribe to registration + signal events */
+        /* Enable periodic signal polling and subscribe to registration + signal events */
         let shared_cl = shared_in.clone();
         spawn(async move {
             let result: Result<(), Error> = async {
-                let (sp, m3gpp, mp) = {
+                let (wanted, sp, m3gpp, mp) = {
                     let s = shared_cl.read().await;
                     (
+                        s.signal_wanted,
                         s.signal_proxy.as_ref().ok_or(Error::noneopt())?.clone(),
                         s.modem_3gpp_proxy.as_ref().ok_or(Error::noneopt())?.clone(),
                         s.modem_proxy.as_ref().ok_or(Error::noneopt())?.clone(),
                     )
                 };
-                let _ = sp.setup(5).await;
+                let _ = sp.setup(if wanted { SIGNAL_RATE } else { 0 }).await;
                 let mut nr_prop = sp.receive_nr5g_changed().await;
                 let mut lte_prop = sp.receive_lte_changed().await;
                 let mut umts_prop = sp.receive_umts_changed().await;
@@ -701,14 +718,23 @@ impl RadioNetworkShared {
                         },
                         e = nr_prop.next().fuse() => {
                             if let Ok(state) = e.ok_or(Error::noneopt())?.get().await {
-                                shared_cl.write().await.signal_strength.nr = nr_signal(&state);
+                                {
+                                    let mut shared = shared_cl.write().await;
+                                    // Cleared because nobody asks for it, not because it is gone
+                                    if !shared.signal_wanted { continue; }
+                                    shared.signal_strength.nr = nr_signal(&state);
+                                }
                                 Self::notify_frontend(&shared_cl).await?;
                             }
                         },
                         e = lte_prop.next().fuse() => {
                             if let Ok(state) = e.ok_or(Error::noneopt())?.get().await {
-                                shared_cl.write().await.signal_strength.lte =
-                                    parse_lte_signal(&state).unwrap_or_else(empty_lte_signal);
+                                {
+                                    let mut shared = shared_cl.write().await;
+                                    if !shared.signal_wanted { continue; }
+                                    shared.signal_strength.lte =
+                                        parse_lte_signal(&state).unwrap_or_else(empty_lte_signal);
+                                }
                                 Self::notify_frontend(&shared_cl).await?;
                             }
                         },
@@ -963,9 +989,23 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
     async fn setIndicationFilter(
         &self,
         serial: i32,
-        _indication_filter: i32,
+        indication_filter: i32,
     ) -> binder::Result<()> {
         entry_check!(&self, serial, setIndicationFilterResponse);
+        // With the screen off and on battery Android doesn't want to hear about the signal. Then
+        // nobody has to ask the modem for it either. Everything else comes as an event anyway.
+        let wanted = indication_filter & IndicationFilter::SIGNAL_STRENGTH.0 != 0;
+        let proxy = {
+            let mut shared = sharedmut!(&self);
+            let changed = shared.signal_wanted != wanted;
+            shared.signal_wanted = wanted;
+            if changed { shared.signal_proxy.clone() } else { None }
+        };
+        if let Some(sp) = proxy {
+            if let Err(e) = sp.setup(if wanted { SIGNAL_RATE } else { 0 }).await {
+                warn!("signal polling: {e}");
+            }
+        }
         okay!(&self, serial, setIndicationFilterResponse)
     }
 
@@ -1040,9 +1080,13 @@ impl IRadioNetworkAsyncServer for RadioNetwork {
         }
 
         entry_check!(&self, serial, setSignalStrengthReportingCriteriaResponse);
-        let sp = shared!(&self).signal_proxy.clone();
+        // Android sends this at every change of the screen as well
+        let (wanted, sp) = {
+            let shared = shared!(&self);
+            (shared.signal_wanted, shared.signal_proxy.clone())
+        };
         if let Some(sp) = sp {
-            let _ = sp.setup(5).await;
+            let _ = sp.setup(if wanted { SIGNAL_RATE } else { 0 }).await;
         }
         okay!(&self, serial, setSignalStrengthReportingCriteriaResponse)
     }
