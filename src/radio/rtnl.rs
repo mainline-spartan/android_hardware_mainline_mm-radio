@@ -79,7 +79,12 @@ impl Link {
         Ok(Link { socket, index, seq: 0 })
     }
 
-    pub fn set_up(&mut self, mtu: u32) -> Result<()> {
+    pub fn set_up(&mut self) -> Result<()> {
+        self.set_link(IFF_UP, None)
+    }
+
+    /// Sets the MTU of an interface that is up.
+    pub fn set_mtu(&mut self, mtu: u32) -> Result<()> {
         self.set_link(IFF_UP, Some(mtu))
     }
 

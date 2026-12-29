@@ -58,7 +58,12 @@ fn configure_interface(ifname: &str, mtu: i32, addresses: &[(String, i32)]) -> b
     }
     let configure = || -> std::io::Result<()> {
         let mut link = Link::open(ifname)?;
-        link.set_up(mtu.max(1280) as u32)?;
+        // rmnet mux devices reject an MTU above their maximum. In one request with the link
+        // state that would leave the link down.
+        link.set_up()?;
+        if let Err(e) = link.set_mtu(mtu.max(1280) as u32) {
+            warn!("cannot set the MTU of {}: {:?}", ifname, e.raw_os_error());
+        }
         link.flush_addresses()?;
         addresses.iter().try_for_each(|(cidr, _)| link.replace_address(cidr))
     };
